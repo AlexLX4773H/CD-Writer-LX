@@ -1,0 +1,202 @@
+import asyncio
+import io
+import json
+from pathlib import Path
+
+import httpx
+from PIL import Image
+
+from app.db.store import AppSettings, AppStore
+from app.models.library import AnimeFranchise, SeasonEntry
+from app.services.artwork_fetcher import ArtworkFetcher
+
+
+def _png_bytes() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGBA", (800, 310), (255, 0, 0, 255)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _jpg_bytes() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (1000, 1426), (10, 20, 40)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _make_franchise(fid: str = "fr_dandadan", title: str = "Dandadan", season_dir: str = "") -> AnimeFranchise:
+    return AnimeFranchise(
+        id=fid,
+        primary_title=title,
+        alternate_title=None,
+        display_name=title,
+        seasons=[
+            SeasonEntry(
+                id="sn_1",
+                franchise_id=fid,
+                bucket="Anime_1",
+                folder_name=title,
+                relative_dir=f"Anime_1/{title}",
+                container_dir=season_dir or f"/media/anime/Anime_1/{title}",
+                primary_title=title,
+                season_number=1,
+                kind="season",
+            )
+        ],
+    )
+
+
+def test_artwork_fetcher_zero_key_uses_anilist_fallback(tmp_path: Path):
+    cfg = tmp_path / "config"
+    anime_root = tmp_path / "anime"
+    anime_root.mkdir()
+    store = AppStore(cfg / "app.db")
+
+    # Pre-seed Fribb offline cache to avoid GitHub network call
+    (cfg / "cache").mkdir(parents=True)
+    (cfg / "cache" / "anime-list-full.json").write_text(
+        json.dumps([{"anilist_id": 171018, "mal_id": 57334, "thetvdb_id": 439972, "themoviedb_id": 240411}]),
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "graphql.anilist.co" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "media": [
+                                {
+                                    "id": 171018,
+                                    "idMal": 57334,
+                                    "format": "TV",
+                                    "title": {"english": "DAN DA DAN", "romaji": "Dandadan", "native": "ダンダダン"},
+                                    "synonyms": [],
+                                    "coverImage": {"extraLarge": "https://img.example/anilist.jpg"},
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
+            res = await fetcher.get_candidates(_make_franchise(), AppSettings())
+            assert res.resolved_ids.anilist_id == 171018
+            assert res.resolved_ids.tvdb_id == 439972
+            assert res.resolved_ids.tmdb_id == 240411
+            assert len(res.posters) == 1
+            assert res.posters[0].provider == "anilist"
+            assert res.logos == []
+
+    asyncio.run(run())
+
+
+def test_artwork_fetcher_fanart_tmdb_waterfall_and_additive_cd_write(tmp_path: Path):
+    cfg = tmp_path / "config"
+    anime_root = tmp_path / "anime"
+    season_dir = anime_root / "Anime_1" / "Dandadan"
+    season_dir.mkdir(parents=True)
+    existing_ep = season_dir / "Dandadan - 01.mkv"
+    existing_ep.write_bytes(b"video-data")
+    existing_art = season_dir / "cd" / "dandadan.jpg"
+    existing_art.parent.mkdir(parents=True)
+    existing_art.write_bytes(b"keep-existing")
+
+    store = AppStore(cfg / "app.db")
+    (cfg / "cache").mkdir(parents=True)
+    (cfg / "cache" / "anime-list-full.json").write_text(
+        json.dumps([{"anilist_id": 171018, "mal_id": 57334, "thetvdb_id": 439972, "themoviedb_id": 240411}]),
+        encoding="utf-8",
+    )
+
+    jpg_data = _jpg_bytes()
+    png_data = _png_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "graphql.anilist.co" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "media": [
+                                {
+                                    "id": 171018,
+                                    "idMal": 57334,
+                                    "format": "TV",
+                                    "title": {"english": "Dandadan", "romaji": "Dandadan"},
+                                    "synonyms": [],
+                                    "coverImage": {"extraLarge": "https://img.example/anilist.jpg"},
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if "webservice.fanart.tv/v3/tv/439972" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "tvposter": [{"id": "1", "url": "https://img.example/fanart_poster.jpg", "lang": "en", "likes": "5"}],
+                    "hdtvlogo": [
+                        {"id": "2", "url": "https://img.example/fanart_ja.png", "lang": "ja", "likes": "9"},
+                        {"id": "3", "url": "https://img.example/fanart_en.png", "lang": "en", "likes": "3"},
+                    ],
+                },
+            )
+        if "api.themoviedb.org/3/tv/240411/images" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "posters": [{"file_path": "/tmdb_textless.jpg", "iso_639_1": None, "width": 2000, "height": 3000, "vote_average": 8.0}],
+                    "logos": [{"file_path": "/tmdb_logo.png", "iso_639_1": "en", "width": 1600, "height": 600, "vote_average": 9.0}],
+                },
+            )
+        if url == "https://img.example/fanart_poster.jpg":
+            return httpx.Response(200, content=jpg_data)
+        if url == "https://img.example/fanart_en.png":
+            return httpx.Response(200, content=png_data)
+        return httpx.Response(404)
+
+    settings = AppSettings(
+        fanart_tv_api_key="ftv-key",
+        tmdb_api_key="tmdb-key",
+        save_fetched_art_to_cd_folder=True,
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
+            fr = _make_franchise(season_dir=str(season_dir))
+            cands = await fetcher.get_candidates(fr, settings)
+            # Fanart.tv ranked first, then TMDB, then AniList
+            assert [p.provider for p in cands.posters] == ["fanart", "tmdb", "anilist"]
+            # English logo ranks ahead of Japanese logo
+            assert cands.logos[0].language == "en"
+            assert cands.logos[0].url == "https://img.example/fanart_en.png"
+
+            art_info, warnings = await fetcher.download_and_save_artwork(
+                fr,
+                settings,
+                poster_url=cands.posters[0].url,
+                logo_url=cands.logos[0].url,
+                provider="fanart",
+            )
+            assert not warnings
+            assert (cfg / "artwork" / fr.id / "poster.jpg").is_file()
+            assert (cfg / "artwork" / fr.id / "logo.png").is_file()
+            assert art_info.source == "fetched_fanart"
+
+            # HARD CONDITION CHECK: existing episode and existing cd/dandadan.jpg are untouched!
+            assert existing_ep.read_bytes() == b"video-data"
+            assert existing_art.read_bytes() == b"keep-existing"
+            # New files were added cleanly without overwriting
+            assert (season_dir / "cd" / "dandadan_1.jpg").is_file()
+            assert (season_dir / "cd" / "dandadan.png").is_file()
+
+    asyncio.run(run())

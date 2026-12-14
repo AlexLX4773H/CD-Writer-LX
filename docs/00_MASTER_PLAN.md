@@ -28,7 +28,7 @@ This plan suite is structured for autonomous implementation in **Antigravity (Ge
 
 ## 3. Core Non-Negotiable Requirements & Invariants
 
-Every component must uphold these eight invariants:
+Every component must uphold these nine invariants:
 
 1. **Single-Layer Optical Media Only**: Support **CD-R (700 MB)**, **DVD-R / DVD+R (DVD-5, 4.7 GB)**, and **BD-R (BD-25, 25 GB)** exclusively. Never include Dual-Layer (DVD-9, BD-50) presets.
 2. **User-Driven Anime Selection**: The user selects which anime/seasons to include in a burn job. The UI continuously displays **Size Selected**, **Disc Capacity**, **Size Remaining** (free space on chosen discs), and **Rest of Size** (unselected library total and remaining unallocated size of any partially split franchise/season).
@@ -38,6 +38,7 @@ Every component must uphold these eight invariants:
 6. **Episode-Boundary Cutoffs Only**: A disc boundary may only occur *after* a complete episode. Never split an episode file and never skip a large episode to pull a later smaller episode forward onto an earlier disc.
 7. **Franchise & Season Contiguity**: Never interleave a different anime between seasons of the same anime (e.g., keep `Mairimashita! Iruma-kun` S1 -> S2 -> S3 -> S4 contiguous), even if inserting another anime would pack space more tightly. Keep seasons intact on a single disc whenever they fit.
 8. **Logo-Driven, Side-Aware Cover Text & Auto Artwork**: Automatically fetch missing posters/logos from Fanart.tv (API key supplied later) or free equivalent sources (TMDB / AniList). When extra text is written on `.etdx` covers (`1.1 - 2.8`, `2.9 - 2.12`, `Season 2`, `Special`), extract fill and outline colors from that anime's `.png` logo—and on 2-anime covers (`DL_007`), pick the color from the logo on the **same side** where the text is placed.
+9. **Non-Destructive Anime Directory Guarantee (HARD CONDITION)**: Never modify, overwrite, rename, move, or delete any existing file or folder inside the anime library directory (`ANIME_CONTAINER_ROOT`). By default `/media/anime` is mounted read-only (`:ro`). Even if mounted read-write (`:rw`) for optional `cd/` artwork creation, the application may **only** create a missing `cd/` directory and write new non-existing artwork files—never deleting, moving, renaming, overwriting, or altering permissions on anything already present.
 
 ---
 

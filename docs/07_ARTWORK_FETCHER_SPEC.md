@@ -81,9 +81,10 @@ Fanart.tv requires a **TVDB ID** (for TV series) or **TMDB ID** (for movies). Us
      2. Local `<season_folder>/cd/` files (`.jpg` + `.png`)
      3. Fetched cache (`/config/artwork/<franchise_id>/`)
      4. Inherited Season 1 artwork for Season 2+/OVA/Specials of the same franchise
-2. **Optional Write-Back to `cd/` Folder**:
+2. **Optional Additive-Only Write-Back to `cd/` Folder**:
    - Setting: `save_fetched_art_to_cd_folder: bool = False`.
-   - If the user enables this AND `/media/anime` is mounted read-write (`rw`), also save the downloaded `<slug>.jpg` and `<slug>.png` directly into `<anime_folder>/cd/` (creating `cd/` if needed, without calling `chmod`/`chown` so NTFS mounts never error).
+   - **HARD CONDITION (Non-Destructive Anime Directory)**: Never delete, move, rename, or overwrite any existing file or folder in the anime directory (`ANIME_CONTAINER_ROOT`).
+   - If the user enables this AND `/media/anime` is mounted read-write (`rw`), only create `<anime_folder>/cd/` (`exist_ok=True`) if absent and write new non-existing `<slug>.jpg` / `<slug>.png` files (if a file with that name already exists, pick a unique non-conflicting filename or skip—never overwrite or delete existing assets, and never call `chmod`/`chown` so NTFS mounts never error).
 
 ---
 

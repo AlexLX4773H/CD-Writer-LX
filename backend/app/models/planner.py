@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from app.config import MediaType
+from app.models.library import EpisodeItem
+
+
+class DiscSegment(BaseModel):
+    franchise_id: str
+    franchise_name: str
+    season_id: str
+    season_folder_name: str
+    season_relative_dir: str
+    season_container_dir: str
+    season_mtime: str
+    season_number: int
+    kind: Literal["season", "movie", "ova", "special"]
+    episodes: list[EpisodeItem] = Field(default_factory=list)
+    segment_size_bytes: int
+    is_partial_season: bool = False
+    ep_start: float
+    ep_end: float
+
+
+class PlannedDisc(BaseModel):
+    disc_index: int
+    media_type: MediaType
+    usable_capacity_bytes: int
+    used_bytes: int
+    remaining_bytes: int
+    fill_percent: float
+    segments: list[DiscSegment] = Field(default_factory=list)
+    distinct_franchises: list[str] = Field(default_factory=list)
+    suggested_label_text: dict[str, str | None] = Field(default_factory=dict)
+
+
+class UnselectedSuggestion(BaseModel):
+    target_type: Literal["franchise", "season"]
+    target_id: str
+    title: str
+    size_bytes: int
+    fit_ratio_percent: float
+
+
+class ComboSuggestion(BaseModel):
+    discs: list[MediaType]
+    label: str
+    total_capacity_bytes: int
+    fill_percent: float
+    waste_bytes: int
+    fits_all: bool
+
+
+class BurnPlan(BaseModel):
+    plan_id: str
+    discs: list[PlannedDisc] = Field(default_factory=list)
+    overflow_episodes: list[EpisodeItem] = Field(default_factory=list)
+    total_capacity_bytes: int = 0
+    total_selected_bytes: int = 0
+    total_allocated_bytes: int = 0
+    total_remaining_bytes: int = 0
+    last_disc_remaining_bytes: int = 0
+    overflow_bytes: int = 0
+    rest_of_library_bytes: int = 0
+    partial_franchise_remaining_bytes: dict[str, int] = Field(default_factory=dict)
+    unselected_fitting_suggestions: list[UnselectedSuggestion] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

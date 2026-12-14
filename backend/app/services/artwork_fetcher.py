@@ -1,0 +1,654 @@
+from __future__ import annotations
+
+import asyncio
+import difflib
+import io
+import json
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+import httpx
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from app.config import get_anime_container_root, get_config_container_root, resolve_non_destructive_cd_target
+from app.db.store import AppSettings, AppStore
+from app.models.library import AnimeFranchise, ArtworkInfo, ExternalIds, LibraryIndex
+from app.services.scanner import resolve_franchise_artwork
+
+ANILIST_URL = "https://graphql.anilist.co"
+FRIBB_MAP_URL = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json"
+FANART_BASE_URL = "https://webservice.fanart.tv/v3"
+TMDB_BASE_URL = "https://api.themoviedb.org/3"
+TMDB_IMG_ORIGINAL = "https://image.tmdb.org/t/p/original"
+TMDB_IMG_THUMB = "https://image.tmdb.org/t/p/w500"
+
+
+class ArtworkCandidate(BaseModel):
+    id: str
+    kind: Literal["poster", "logo"]
+    provider: Literal["fanart", "tmdb", "anilist"]
+    url: str
+    preview_url: str
+    language: str = ""
+    is_textless: bool = False
+    width: int | None = None
+    height: int | None = None
+    likes: float = 0.0
+    score: float = 0.0
+    badge: str = ""
+
+
+class ArtworkCandidatesResponse(BaseModel):
+    franchise_id: str
+    primary_title: str
+    alternate_title: str | None = None
+    resolved_ids: ExternalIds
+    posters: list[ArtworkCandidate] = Field(default_factory=list)
+    logos: list[ArtworkCandidate] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class BulkFetchStatus(BaseModel):
+    job_id: str
+    status: Literal["running", "completed", "failed"] = "running"
+    total: int = 0
+    completed: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    current_anime: str | None = None
+    errors: list[str] = Field(default_factory=list)
+
+
+def _norm_title(val: str | None) -> str:
+    if not val:
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", val.lower()).strip()
+
+
+def _title_similarity(a: str, b: str) -> float:
+    na, nb = _norm_title(a), _norm_title(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
+def _slugify(val: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", val.lower()).strip("-")
+    return slug[:60] or "anime"
+
+
+class ArtworkFetcher:
+    def __init__(
+        self,
+        store: AppStore,
+        config_root: Path | None = None,
+        anime_root: Path | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.store = store
+        self.config_root = config_root or get_config_container_root()
+        self.anime_root = anime_root or get_anime_container_root()
+        self._injected_client = client
+        self._fribb_by_anilist: dict[int, dict] | None = None
+        self._fribb_by_mal: dict[int, dict] | None = None
+        self.bulk_jobs: dict[str, BulkFetchStatus] = {}
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._injected_client is not None:
+            return self._injected_client
+        return httpx.AsyncClient(timeout=20.0, follow_redirects=True)
+
+    async def _request_with_retry(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        **kwargs,
+    ) -> httpx.Response:
+        delay = 0.6
+        for attempt in range(3):
+            resp = await client.request(method, url, **kwargs)
+            if resp.status_code == 429 and attempt < 2:
+                await asyncio.sleep(delay)
+                delay *= 2
+                continue
+            return resp
+        return resp
+
+    async def _ensure_fribb_map(self, client: httpx.AsyncClient) -> tuple[dict[int, dict], dict[int, dict]]:
+        if self._fribb_by_anilist is not None and self._fribb_by_mal is not None:
+            return (self._fribb_by_anilist, self._fribb_by_mal)
+
+        cache_file = self.config_root / "cache" / "anime-list-full.json"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        raw_items: list[dict] = []
+
+        stale = True
+        if cache_file.is_file():
+            age_days = (time.time() - cache_file.stat().st_mtime) / 86400.0
+            stale = age_days > 7.0
+            if not stale:
+                try:
+                    raw_items = json.loads(cache_file.read_text(encoding="utf-8"))
+                except Exception:
+                    raw_items = []
+                    stale = True
+
+        if stale or not raw_items:
+            try:
+                resp = await self._request_with_retry(client, "GET", FRIBB_MAP_URL)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, list):
+                        raw_items = data
+                        cache_file.write_text(json.dumps(data), encoding="utf-8")
+            except Exception:
+                if cache_file.is_file() and not raw_items:
+                    try:
+                        raw_items = json.loads(cache_file.read_text(encoding="utf-8"))
+                    except Exception:
+                        raw_items = []
+
+        by_ani: dict[int, dict] = {}
+        by_mal: dict[int, dict] = {}
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            ani = item.get("anilist_id")
+            mal = item.get("mal_id")
+            if isinstance(ani, int):
+                by_ani[ani] = item
+            if isinstance(mal, int):
+                by_mal[mal] = item
+
+        self._fribb_by_anilist = by_ani
+        self._fribb_by_mal = by_mal
+        return (by_ani, by_mal)
+
+    async def _search_anilist(
+        self, client: httpx.AsyncClient, query: str
+    ) -> tuple[dict | None, float]:
+        gql = """
+        query ($search: String) {
+          Page(page: 1, perPage: 5) {
+            media(search: $search, type: ANIME) {
+              id
+              idMal
+              format
+              title { romaji english native }
+              synonyms
+              coverImage { extraLarge large }
+            }
+          }
+        }
+        """
+        try:
+            resp = await self._request_with_retry(
+                client,
+                "POST",
+                ANILIST_URL,
+                json={"query": gql, "variables": {"search": query}},
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            if resp.status_code != 200:
+                return (None, 0.0)
+            media_list = resp.json().get("data", {}).get("Page", {}).get("media", []) or []
+        except Exception:
+            return (None, 0.0)
+
+        best_item = None
+        best_score = 0.0
+        for item in media_list:
+            titles = item.get("title") or {}
+            candidates = [
+                titles.get("english"),
+                titles.get("romaji"),
+                titles.get("native"),
+                *(item.get("synonyms") or []),
+            ]
+            score = max((_title_similarity(query, c) for c in candidates if c), default=0.0)
+            if score > best_score:
+                best_score = score
+                best_item = item
+        if best_item is None and media_list:
+            best_item = media_list[0]
+            best_score = 0.4
+        return (best_item, best_score)
+
+    async def _search_tmdb(
+        self,
+        client: httpx.AsyncClient,
+        query: str,
+        tmdb_api_key: str,
+        is_movie: bool,
+    ) -> tuple[int | None, int | None]:
+        endpoint = "movie" if is_movie else "tv"
+        try:
+            resp = await self._request_with_retry(
+                client,
+                "GET",
+                f"{TMDB_BASE_URL}/search/{endpoint}",
+                params={"api_key": tmdb_api_key, "query": query},
+            )
+            if resp.status_code != 200:
+                return (None, None)
+            results = resp.json().get("results") or []
+            if not results:
+                return (None, None)
+            tmdb_id = results[0].get("id")
+            if not isinstance(tmdb_id, int):
+                return (None, None)
+            tvdb_id = None
+            if not is_movie:
+                ext_resp = await self._request_with_retry(
+                    client,
+                    "GET",
+                    f"{TMDB_BASE_URL}/tv/{tmdb_id}/external_ids",
+                    params={"api_key": tmdb_api_key},
+                )
+                if ext_resp.status_code == 200:
+                    raw_tvdb = ext_resp.json().get("tvdb_id")
+                    if isinstance(raw_tvdb, int):
+                        tvdb_id = raw_tvdb
+            return (tmdb_id, tvdb_id)
+        except Exception:
+            return (None, None)
+
+    async def resolve_ids_and_anilist_art(
+        self,
+        franchise: AnimeFranchise,
+        settings: AppSettings,
+        query_override: str | None = None,
+        tvdb_override: int | None = None,
+        tmdb_override: int | None = None,
+    ) -> tuple[ExternalIds, str | None, list[str]]:
+        notes: list[str] = []
+        stored_ids = self.store.get_external_ids(franchise.id) or franchise.external_ids.model_copy()
+        ids = ExternalIds(
+            anilist_id=stored_ids.anilist_id,
+            mal_id=stored_ids.mal_id,
+            tvdb_id=tvdb_override if tvdb_override is not None else stored_ids.tvdb_id,
+            tmdb_id=tmdb_override if tmdb_override is not None else stored_ids.tmdb_id,
+        )
+        is_movie = all(s.kind == "movie" for s in franchise.seasons) if franchise.seasons else False
+        anilist_poster: str | None = None
+
+        async def _run(client: httpx.AsyncClient) -> tuple[ExternalIds, str | None]:
+            nonlocal anilist_poster
+            search_primary = query_override or franchise.primary_title
+            best_media, score = await self._search_anilist(client, search_primary)
+            if (best_media is None or score < 0.80) and franchise.alternate_title and not query_override:
+                alt_media, alt_score = await self._search_anilist(client, franchise.alternate_title)
+                if alt_media and alt_score > score:
+                    best_media, score = alt_media, alt_score
+
+            if best_media:
+                ids.anilist_id = ids.anilist_id or best_media.get("id")
+                ids.mal_id = ids.mal_id or best_media.get("idMal")
+                cover_img = best_media.get("coverImage") or {}
+                anilist_poster = cover_img.get("extraLarge") or cover_img.get("large")
+
+            # Step 2: Fribb offline ID map
+            if (ids.tvdb_id is None or ids.tmdb_id is None) and (ids.anilist_id or ids.mal_id):
+                by_ani, by_mal = await self._ensure_fribb_map(client)
+                entry = None
+                if ids.anilist_id and ids.anilist_id in by_ani:
+                    entry = by_ani[ids.anilist_id]
+                elif ids.mal_id and ids.mal_id in by_mal:
+                    entry = by_mal[ids.mal_id]
+                if entry:
+                    if ids.tvdb_id is None and isinstance(entry.get("thetvdb_id"), int):
+                        ids.tvdb_id = entry["thetvdb_id"]
+                    if ids.tmdb_id is None and isinstance(entry.get("themoviedb_id"), int):
+                        ids.tmdb_id = entry["themoviedb_id"]
+
+            # Step 3: TMDB search fallback for new seasonal anime
+            if settings.tmdb_api_key and (ids.tmdb_id is None or (not is_movie and ids.tvdb_id is None)):
+                tmdb_id, tvdb_id = await self._search_tmdb(client, search_primary, settings.tmdb_api_key, is_movie)
+                if tmdb_id is None and franchise.alternate_title and not query_override:
+                    tmdb_id, tvdb_id = await self._search_tmdb(client, franchise.alternate_title, settings.tmdb_api_key, is_movie)
+                if ids.tmdb_id is None and tmdb_id is not None:
+                    ids.tmdb_id = tmdb_id
+                if ids.tvdb_id is None and tvdb_id is not None:
+                    ids.tvdb_id = tvdb_id
+
+            return (ids, anilist_poster)
+
+        if self._injected_client is not None:
+            ids, anilist_poster = await _run(self._injected_client)
+        else:
+            async with self._get_client() as client:
+                ids, anilist_poster = await _run(client)
+
+        self.store.save_external_ids(franchise.id, ids)
+        return (ids, anilist_poster, notes)
+
+    async def get_candidates(
+        self,
+        franchise: AnimeFranchise,
+        settings: AppSettings,
+        query_override: str | None = None,
+        tvdb_override: int | None = None,
+        tmdb_override: int | None = None,
+    ) -> ArtworkCandidatesResponse:
+        ids, anilist_poster, notes = await self.resolve_ids_and_anilist_art(
+            franchise, settings, query_override, tvdb_override, tmdb_override
+        )
+        is_movie = all(s.kind == "movie" for s in franchise.seasons) if franchise.seasons else False
+        posters: list[ArtworkCandidate] = []
+        logos: list[ArtworkCandidate] = []
+
+        async def _collect(client: httpx.AsyncClient) -> None:
+            # 1. Fanart.tv v3
+            if settings.fanart_tv_api_key:
+                fanart_url = None
+                if is_movie and ids.tmdb_id:
+                    fanart_url = f"{FANART_BASE_URL}/movies/{ids.tmdb_id}"
+                elif not is_movie and ids.tvdb_id:
+                    fanart_url = f"{FANART_BASE_URL}/tv/{ids.tvdb_id}"
+
+                if fanart_url:
+                    headers = {"api-key": settings.fanart_tv_api_key}
+                    if settings.fanart_tv_client_key:
+                        headers["client-key"] = settings.fanart_tv_client_key
+                    try:
+                        resp = await self._request_with_retry(client, "GET", fanart_url, headers=headers)
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            poster_keys = ["movieposter"] if is_movie else ["tvposter", "seasonposter"]
+                            for pkey in poster_keys:
+                                for item in data.get(pkey) or []:
+                                    url = item.get("url")
+                                    if not url:
+                                        continue
+                                    lang = str(item.get("lang") or "")
+                                    likes = float(item.get("likes") or 0)
+                                    lang_boost = 100.0 if lang in ("en", "00", "") else 0.0
+                                    posters.append(
+                                        ArtworkCandidate(
+                                            id=f"fanart_p_{item.get('id', uuid.uuid4().hex[:6])}",
+                                            kind="poster",
+                                            provider="fanart",
+                                            url=url,
+                                            preview_url=url,
+                                            language=lang or "00",
+                                            is_textless=(lang == "00"),
+                                            width=1000,
+                                            height=1426,
+                                            likes=likes,
+                                            score=1000.0 + lang_boost + likes,
+                                            badge="Fanart.tv",
+                                        )
+                                    )
+                            logo_keys = [("hdmovielogo", 50.0), ("movielogo", 10.0)] if is_movie else [("hdtvlogo", 50.0), ("clearlogo", 10.0)]
+                            for lkey, hd_boost in logo_keys:
+                                for item in data.get(lkey) or []:
+                                    url = item.get("url")
+                                    if not url:
+                                        continue
+                                    lang = str(item.get("lang") or "")
+                                    likes = float(item.get("likes") or 0)
+                                    lang_boost = 300.0 if lang == "en" else (200.0 if lang == "ja" else (100.0 if lang in ("00", "") else 0.0))
+                                    w, h = (800, 310) if "hd" in lkey else (400, 155)
+                                    logos.append(
+                                        ArtworkCandidate(
+                                            id=f"fanart_l_{item.get('id', uuid.uuid4().hex[:6])}",
+                                            kind="logo",
+                                            provider="fanart",
+                                            url=url,
+                                            preview_url=url,
+                                            language=lang or "00",
+                                            width=w,
+                                            height=h,
+                                            likes=likes,
+                                            score=1000.0 + lang_boost + hd_boost + likes,
+                                            badge="Fanart.tv",
+                                        )
+                                    )
+                    except Exception:
+                        notes.append("Fanart.tv request failed; fell back to secondary providers.")
+            else:
+                notes.append("FANART_TV_API_KEY not configured — showing TMDB / AniList candidates.")
+
+            # 2. TMDB Images v3
+            if settings.tmdb_api_key and ids.tmdb_id:
+                tmdb_kind = "movie" if is_movie else "tv"
+                try:
+                    resp = await self._request_with_retry(
+                        client,
+                        "GET",
+                        f"{TMDB_BASE_URL}/{tmdb_kind}/{ids.tmdb_id}/images",
+                        params={
+                            "api_key": settings.tmdb_api_key,
+                            "include_image_language": "en,ja,null",
+                        },
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        for item in data.get("posters") or []:
+                            fp = item.get("file_path")
+                            if not fp:
+                                continue
+                            w = int(item.get("width") or 0)
+                            h = int(item.get("height") or 0)
+                            if w and h and h < w:
+                                continue
+                            iso = item.get("iso_639_1")
+                            is_textless = iso is None
+                            vote = float(item.get("vote_average") or 0.0)
+                            score = 500.0 + (200.0 if is_textless else 80.0) + vote * 10.0 + (w / 1000.0)
+                            posters.append(
+                                ArtworkCandidate(
+                                    id=f"tmdb_p_{uuid.uuid4().hex[:8]}",
+                                    kind="poster",
+                                    provider="tmdb",
+                                    url=f"{TMDB_IMG_ORIGINAL}{fp}",
+                                    preview_url=f"{TMDB_IMG_THUMB}{fp}",
+                                    language=iso or "textless",
+                                    is_textless=is_textless,
+                                    width=w or None,
+                                    height=h or None,
+                                    likes=vote,
+                                    score=score,
+                                    badge="TMDB",
+                                )
+                            )
+                        for item in data.get("logos") or []:
+                            fp = item.get("file_path") or ""
+                            if not fp.lower().endswith(".png"):
+                                continue
+                            iso = item.get("iso_639_1")
+                            w = int(item.get("width") or 0)
+                            h = int(item.get("height") or 0)
+                            vote = float(item.get("vote_average") or 0.0)
+                            lang_boost = 200.0 if iso == "en" else (120.0 if iso == "ja" else 40.0)
+                            logos.append(
+                                ArtworkCandidate(
+                                    id=f"tmdb_l_{uuid.uuid4().hex[:8]}",
+                                    kind="logo",
+                                    provider="tmdb",
+                                    url=f"{TMDB_IMG_ORIGINAL}{fp}",
+                                    preview_url=f"{TMDB_IMG_THUMB}{fp}",
+                                    language=iso or "00",
+                                    width=w or None,
+                                    height=h or None,
+                                    likes=vote,
+                                    score=500.0 + lang_boost + vote * 10.0 + (w / 1000.0),
+                                    badge="TMDB",
+                                )
+                            )
+                except Exception:
+                    notes.append("TMDB Images lookup failed.")
+
+            # 3. AniList zero-key poster fallback
+            if anilist_poster:
+                posters.append(
+                    ArtworkCandidate(
+                        id=f"anilist_p_{ids.anilist_id or '0'}",
+                        kind="poster",
+                        provider="anilist",
+                        url=anilist_poster,
+                        preview_url=anilist_poster,
+                        language="ja",
+                        is_textless=False,
+                        likes=0.0,
+                        score=100.0,
+                        badge="AniList",
+                    )
+                )
+
+        if self._injected_client is not None:
+            await _collect(self._injected_client)
+        else:
+            async with self._get_client() as client:
+                await _collect(client)
+
+        posters.sort(key=lambda c: c.score, reverse=True)
+        logos.sort(key=lambda c: c.score, reverse=True)
+
+        return ArtworkCandidatesResponse(
+            franchise_id=franchise.id,
+            primary_title=franchise.primary_title,
+            alternate_title=franchise.alternate_title,
+            resolved_ids=ids,
+            posters=posters,
+            logos=logos,
+            notes=notes,
+        )
+
+    async def download_and_save_artwork(
+        self,
+        franchise: AnimeFranchise,
+        settings: AppSettings,
+        poster_url: str | None = None,
+        logo_url: str | None = None,
+        provider: str = "fanart",
+    ) -> tuple[ArtworkInfo, list[str]]:
+        """
+        Download selected poster/logo into `/config/artwork/<franchise_id>/`.
+        If `settings.save_fetched_art_to_cd_folder` is True, additively writes ONLY
+        new non-existing files inside `<season_dir>/cd/` (never overwriting or deleting anything).
+        """
+        warnings: list[str] = []
+        art_dir = self.config_root / "artwork" / franchise.id
+        art_dir.mkdir(parents=True, exist_ok=True)
+        slug = _slugify(franchise.primary_title)
+
+        async def _fetch_bytes(client: httpx.AsyncClient, url: str) -> bytes:
+            resp = await self._request_with_retry(client, "GET", url)
+            resp.raise_for_status()
+            return resp.content
+
+        async def _run(client: httpx.AsyncClient) -> None:
+            if poster_url:
+                raw_bg = await _fetch_bytes(client, poster_url)
+                with Image.open(io.BytesIO(raw_bg)) as img:
+                    rgb = img.convert("RGB")
+                    rgb.save(art_dir / "poster.jpg", format="JPEG", quality=92)
+                if settings.save_fetched_art_to_cd_folder and franchise.seasons:
+                    self._try_additive_cd_write(
+                        Path(franchise.seasons[0].container_dir),
+                        f"{slug}.jpg",
+                        (art_dir / "poster.jpg").read_bytes(),
+                        warnings,
+                    )
+
+            if logo_url:
+                raw_logo = await _fetch_bytes(client, logo_url)
+                with Image.open(io.BytesIO(raw_logo)) as img:
+                    rgba = img.convert("RGBA")
+                    rgba.save(art_dir / "logo.png", format="PNG")
+                if settings.save_fetched_art_to_cd_folder and franchise.seasons:
+                    self._try_additive_cd_write(
+                        Path(franchise.seasons[0].container_dir),
+                        f"{slug}.png",
+                        (art_dir / "logo.png").read_bytes(),
+                        warnings,
+                    )
+
+        if self._injected_client is not None:
+            await _run(self._injected_client)
+        else:
+            async with self._get_client() as client:
+                await _run(client)
+
+        meta = {
+            "provider": provider,
+            "poster_url": poster_url,
+            "logo_url": logo_url,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        (art_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        local_bg = franchise.seasons[0].artwork.background_jpg if franchise.seasons and franchise.seasons[0].artwork.source == "local_cd" else None
+        local_logo = franchise.seasons[0].artwork.logo_png if franchise.seasons and franchise.seasons[0].artwork.source == "local_cd" else None
+        info = resolve_franchise_artwork(franchise.id, local_bg, local_logo, self.config_root)
+        return (info, warnings)
+
+    def _try_additive_cd_write(
+        self,
+        season_dir: Path,
+        desired_filename: str,
+        payload: bytes,
+        warnings: list[str],
+    ) -> None:
+        try:
+            target = resolve_non_destructive_cd_target(self.anime_root, season_dir, desired_filename)
+            if target is not None and not target.exists():
+                target.write_bytes(payload)
+        except OSError as exc:
+            warnings.append(f"Skipped cd/ write-back (library read-only or inaccessible): {exc}")
+
+    def start_bulk_fetch(self, library: LibraryIndex, settings: AppSettings) -> str:
+        job_id = f"artjob_{uuid.uuid4().hex[:8]}"
+        targets = [f for f in library.franchises if not (f.has_poster and f.has_logo)]
+        status = BulkFetchStatus(job_id=job_id, status="running", total=len(targets))
+        self.bulk_jobs[job_id] = status
+        asyncio.create_task(self._run_bulk_job(job_id, targets, settings))
+        return job_id
+
+    async def _run_bulk_job(
+        self,
+        job_id: str,
+        targets: list[AnimeFranchise],
+        settings: AppSettings,
+    ) -> None:
+        job = self.bulk_jobs[job_id]
+        try:
+            for franchise in targets:
+                job.current_anime = franchise.primary_title
+                try:
+                    cands = await self.get_candidates(franchise, settings)
+                    best_poster = cands.posters[0] if (not franchise.has_poster and cands.posters) else None
+                    best_logo = cands.logos[0] if (not franchise.has_logo and cands.logos) else None
+                    if best_poster or best_logo:
+                        provider = (best_logo or best_poster).provider  # type: ignore[union-attr]
+                        await self.download_and_save_artwork(
+                            franchise=franchise,
+                            settings=settings,
+                            poster_url=best_poster.url if best_poster else None,
+                            logo_url=best_logo.url if best_logo else None,
+                            provider=provider,
+                        )
+                        job.succeeded += 1
+                    else:
+                        job.failed += 1
+                        job.errors.append(f"No matching artwork found for {franchise.primary_title}")
+                except Exception as exc:
+                    job.failed += 1
+                    job.errors.append(f"{franchise.primary_title}: {exc}")
+                finally:
+                    job.completed += 1
+                await asyncio.sleep(0.35)
+            job.current_anime = None
+            job.status = "completed"
+        except Exception as exc:
+            job.status = "failed"
+            job.errors.append(str(exc))

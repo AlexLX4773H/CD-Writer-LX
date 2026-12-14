@@ -27,6 +27,7 @@ It scans your local collection, fetches missing high-resolution posters and tran
 - **Episode-Boundary Cutoffs Only:** Disc splits occur exclusively between complete episodes.
 - **Franchise Contiguity:** Seasons of the same series remain grouped together without interleaving unrelated titles.
 - **Real-Time Capacity Metrics:** Live **Selected Size**, **Total Capacity**, **Size Remaining**, **Overflow**, **Rest of Library** totals, and **Fits!** suggestions to top up remaining disc space.
+- **Non-Destructive Library Safety (Hard Condition):** Never deletes, moves, renames, or overwrites anything in your anime directory. Media mounts default to read-only (`:ro`), and optional `cd/` artwork creation is strictly additive-only.
 
 ### 4. Native Windows Export Formats
 - **CDBurnerXP Compilations (`.dxp`):** Generates UTF-8 (with BOM) + CRLF XML 1.0 project files matching CDBurnerXP `4.5.8.7128`, translating Docker container paths (`/media/anime/...`) to Windows host paths (`V:\Anime\...`) with optional release-subfolder flattening.

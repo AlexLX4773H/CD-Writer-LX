@@ -1,0 +1,163 @@
+from app.db.store import AppSettings
+from app.models.library import AnimeFranchise, EpisodeItem, LibraryIndex, SeasonEntry
+from app.services.planner import compute_burn_plan, suggest_combos
+
+
+def _make_ep(sid: str, num: int, size_bytes: int) -> EpisodeItem:
+    return EpisodeItem(
+        id=f"{sid}_e{num}",
+        filename=f"{sid} - {num:02d}.mkv",
+        relative_path=f"Anime_1/{sid}/{sid} - {num:02d}.mkv",
+        container_path=f"/media/anime/Anime_1/{sid}/{sid} - {num:02d}.mkv",
+        size_bytes=size_bytes,
+        mtime="2026-01-01 00:00:00",
+        episode_number=float(num),
+        season_number=1,
+    )
+
+
+def _make_franchise(fid: str, title: str, seasons_spec: list[tuple[int, int, int]]) -> AnimeFranchise:
+    """seasons_spec: [(season_num, ep_count, bytes_per_ep)]"""
+    seasons: list[SeasonEntry] = []
+    for snum, ep_count, ep_bytes in seasons_spec:
+        sid = f"{fid}_s{snum}"
+        eps = []
+        for i in range(1, ep_count + 1):
+            ep = _make_ep(sid, i, ep_bytes)
+            ep.season_number = snum
+            eps.append(ep)
+        seasons.append(
+            SeasonEntry(
+                id=sid,
+                franchise_id=fid,
+                bucket="Anime_1",
+                folder_name=title if snum == 1 else f"{title} Season {snum}",
+                relative_dir=f"Anime_1/{title}" if snum == 1 else f"Anime_1/{title} Season {snum}",
+                container_dir=f"/media/anime/Anime_1/{title}",
+                primary_title=title,
+                season_number=snum,
+                kind="season",
+                episodes=eps,
+                total_size_bytes=ep_count * ep_bytes,
+                episode_count=ep_count,
+            )
+        )
+    return AnimeFranchise(
+        id=fid,
+        primary_title=title,
+        display_name=title,
+        seasons=seasons,
+        total_size_bytes=sum(s.total_size_bytes for s in seasons),
+        total_episodes=sum(s.episode_count for s in seasons),
+    )
+
+
+def _build_lib(franchises: list[AnimeFranchise]) -> LibraryIndex:
+    return LibraryIndex(
+        scanned_at="2026-01-01T00:00:00Z",
+        container_root="/media/anime",
+        franchises=franchises,
+        total_size_bytes=sum(f.total_size_bytes for f in franchises),
+        total_franchises=len(franchises),
+        total_seasons=sum(len(f.seasons) for f in franchises),
+        total_episodes=sum(f.total_episodes for f in franchises),
+    )
+
+
+def test_episode_boundary_cutoffs_and_strict_order():
+    settings = AppSettings()
+    # 12 episodes * 450 MB = 5.4 GB -> 10 eps (4.5 GB) fit on DVD (4.62 GB), 2 eps go to CD (0.9 GB -> wait: 2*450MB=900MB, so use 300MB/ep? Let's use 400MB * 12 = 4.8GB)
+    # 400_000_000 * 11 = 4_400_000_000 <= 4_620_000_000; 12th ep = 400_000_000 -> goes to CD (700M)!
+    f1 = _make_franchise("paladin", "Faraway Paladin", [(1, 12, 400_000_000)])
+    f_unselected = _make_franchise("other", "Other Show", [(1, 1, 200_000_000)])
+    lib = _build_lib([f1, f_unselected])
+
+    plan = compute_burn_plan(lib, ["paladin_s1"], ["DVD", "CD"], settings)
+    assert plan.overflow_bytes == 0
+    assert plan.total_selected_bytes == 4_800_000_000
+    assert plan.total_allocated_bytes == 4_800_000_000
+    assert plan.rest_of_library_bytes == 200_000_000
+
+    d1, d2 = plan.discs
+    assert [e.episode_number for e in d1.segments[0].episodes] == list(range(1, 12))
+    assert [e.episode_number for e in d2.segments[0].episodes] == [12.0]
+    assert d1.segments[0].is_partial_season is True
+    assert d2.segments[0].is_partial_season is True
+    assert d1.suggested_label_text["paladin"] == "1.1 - 1.11"
+    assert d2.suggested_label_text["paladin"] == "1.12 - 1.12"
+    assert any(s.target_id == "other" for s in plan.unselected_fitting_suggestions)
+
+
+def test_franchise_contiguity_never_interleaved():
+    settings = AppSettings()
+    # Franchise A has S1 (2.5 GB) + S2 (2.5 GB) = 5.0 GB across Disc 1 & Disc 2.
+    # Franchise B is 1.5 GB (fits cleanly in Disc 1's remaining 2.12 GB if it were interleaved, which MUST NOT happen!)
+    fa = _make_franchise("iruma", "Mairimashita Iruma", [(1, 5, 500_000_000), (2, 5, 500_000_000)])
+    fb = _make_franchise("short", "Short Anime", [(1, 3, 500_000_000)])
+    lib = _build_lib([fa, fb])
+
+    plan = compute_burn_plan(
+        lib,
+        ["iruma_s1", "iruma_s2", "short_s1"],
+        ["DVD", "DVD"],
+        settings,
+        lock_franchise_order=True,
+    )
+    assert plan.overflow_bytes == 0
+    # Disc 1 must have Iruma S1 + part of Iruma S2 (NOT Short Anime squeezed in between S1 and S2!)
+    d1_fids = [s.franchise_id for s in plan.discs[0].segments]
+    assert all(fid == "iruma" for fid in d1_fids)
+    assert plan.discs[0].suggested_label_text["iruma"] == "1.1 - 2.4"
+
+
+def test_never_skip_large_episode_to_pull_later_smaller_episode():
+    settings = AppSettings()
+    # Episode 1 = 3.0 GB, Episode 2 = 2.0 GB (total 5 GB, won't fit together on DVD), Episode 3 = 0.5 GB
+    # On Disc 1 (4.62 GB): Ep 1 (3.0 GB) fits. Ep 2 (2.0 GB) doesn't fit. Ep 3 (0.5 GB) MUST NOT jump ahead onto Disc 1!
+    ep1 = _make_ep("s1", 1, 3_000_000_000)
+    ep2 = _make_ep("s1", 2, 2_000_000_000)
+    ep3 = _make_ep("s1", 3, 500_000_000)
+    season = SeasonEntry(
+        id="s1",
+        franchise_id="f1",
+        bucket="Anime_1",
+        folder_name="Test",
+        relative_dir="Anime_1/Test",
+        container_dir="/media/anime/Anime_1/Test",
+        primary_title="Test",
+        season_number=1,
+        kind="season",
+        episodes=[ep1, ep2, ep3],
+        total_size_bytes=5_500_000_000,
+        episode_count=3,
+    )
+    f = AnimeFranchise(
+        id="f1",
+        primary_title="Test",
+        display_name="Test",
+        seasons=[season],
+        total_size_bytes=season.total_size_bytes,
+        total_episodes=3,
+    )
+    lib = _build_lib([f])
+    plan = compute_burn_plan(lib, ["s1"], ["DVD", "DVD"], settings)
+    assert [e.episode_number for e in plan.discs[0].segments[0].episodes] == [1.0]
+    assert [e.episode_number for e in plan.discs[1].segments[0].episodes] == [2.0, 3.0]
+
+
+def test_unfittable_episode_warning_and_combo_suggestions():
+    settings = AppSettings()
+    # 6 GB 4K movie exceeds 4.62 GB DVD
+    f = _make_franchise("yourname", "Your Name", [(1, 1, 6_000_000_000)])
+    lib = _build_lib([f])
+
+    plan = compute_burn_plan(lib, ["yourname_s1"], ["DVD"], settings)
+    assert plan.overflow_bytes == 6_000_000_000
+    assert any("UNFITTABLE_EPISODE" in w for w in plan.warnings)
+
+    # Combo suggester for 4.9 GB prefers 1 DVD + 1 CD over 2 DVD
+    f_combo = _make_franchise("c1", "Combo Test", [(1, 10, 490_000_000)])
+    lib2 = _build_lib([f_combo])
+    combos = suggest_combos(lib2, ["c1_s1"], settings)
+    assert combos[0].discs == ["DVD", "CD"]
+    assert combos[0].label == "1 DVD + 1 CD"

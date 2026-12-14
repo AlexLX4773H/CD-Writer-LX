@@ -1,0 +1,9 @@
+[project]
+name = "cd-writer-lx-backend"
+version = "0.1.0"
+description = "CD Writer LX backend for single-layer optical disc planning, CDBurnerXP (.dxp) and Epson Photo+ (.etdx) export."
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

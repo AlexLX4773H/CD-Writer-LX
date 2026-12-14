@@ -70,7 +70,7 @@ services:
       - ${CONFIG_HOST_DIR:-./config}:/config
 ```
 
-> **NTFS / CasaOS Note**: Because `/media/anime` is mounted `:ro` by default, the app never attempts to write POSIX permissions or metadata back to external NTFS drives. All generated `.dxp`/`.etdx` files and fetched artwork go strictly to `/exports` and `/config` (unless the user explicitly mounts `:rw` and enables `cd/` write-back).
+> **NTFS / CasaOS & Non-Destructive Hard Condition**: Because `/media/anime` is mounted `:ro` by default, the app never attempts to write POSIX permissions or metadata back to external NTFS drives. **Hard Condition**: The app must NEVER delete, move, rename, or overwrite any existing file or folder inside the anime directory (`/media/anime`). All generated `.dxp`/`.etdx` files and fetched artwork go strictly to `/exports` and `/config`; even if `/media/anime` is explicitly mounted `:rw` and `cd/` write-back is enabled, only creating `cd/` and adding non-existing new files is permitted (never removing, moving, or overwriting anything).
 
 ---
 

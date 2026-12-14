@@ -62,6 +62,7 @@ Lexicographical sorting **fails** on this collection. The parser must handle all
 
 ## 2. Video & Artwork File Rules
 
+- **HARD CONDITION — Strict Read-Only Library Scanning**: The directory scanner must **never** create, modify, rename, move, or delete any file or folder inside `ANIME_CONTAINER_ROOT` (never call `unlink`, `rmdir`, `rmtree`, `rename`, `move`, or write operations during scanning).
 - **Included video extensions** (case-insensitive): `.mkv`, `.mp4`, `.avi`, `.m4v`, `.webm`, `.ts`, `.mov`
 - **Ignored directories**: `cd`, `CD`, `@eaDir`, `$RECYCLE.BIN`, `System Volume Information`, `.git`
 - **Ignored files**: `.txt`, `.nfo`, `.jpg`, `.jpeg`, `.png`, `.webp`, `.srt`, `.ass`, `.dxp`, `.etdx`, `Thumbs.db`, `.DS_Store`

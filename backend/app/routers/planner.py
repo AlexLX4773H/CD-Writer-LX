@@ -1,0 +1,57 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+
+from app.config import MediaType
+from app.deps import AppContainer, get_container
+from app.models.planner import BurnPlan, ComboSuggestion
+from app.services.planner import compute_burn_plan, suggest_combos
+
+router = APIRouter(prefix="/api/plan", tags=["planner"])
+
+
+class ComputePlanRequest(BaseModel):
+    selected_season_ids: list[str] = Field(default_factory=list)
+    discs: list[MediaType] = Field(default_factory=lambda: ["DVD"])
+    lock_franchise_order: bool = False
+    franchise_order_override: list[str] | None = None
+    forced_breaks: list[str] | None = None
+
+
+class SuggestCombosRequest(BaseModel):
+    selected_season_ids: list[str] = Field(default_factory=list)
+
+
+@router.post("/compute", response_model=BurnPlan)
+def compute_plan(
+    payload: ComputePlanRequest,
+    container: AppContainer = Depends(get_container),
+) -> BurnPlan:
+    lib = container.get_library(force_scan=False)
+    settings = container.store.get_settings()
+    plan = compute_burn_plan(
+        library=lib,
+        selected_season_ids=payload.selected_season_ids,
+        discs=payload.discs,
+        settings=settings,
+        lock_franchise_order=payload.lock_franchise_order,
+        franchise_order_override=payload.franchise_order_override,
+        forced_breaks=payload.forced_breaks,
+    )
+    container.recent_plans[plan.plan_id] = plan
+    # Keep bounded memory of recent plans
+    if len(container.recent_plans) > 25:
+        oldest = next(iter(container.recent_plans))
+        container.recent_plans.pop(oldest, None)
+    return plan
+
+
+@router.post("/suggest-combos", response_model=list[ComboSuggestion])
+def suggest_disc_combos(
+    payload: SuggestCombosRequest,
+    container: AppContainer = Depends(get_container),
+) -> list[ComboSuggestion]:
+    lib = container.get_library(force_scan=False)
+    settings = container.store.get_settings()
+    return suggest_combos(lib, payload.selected_season_ids, settings)
