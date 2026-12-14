@@ -1,0 +1,107 @@
+# CD Writer LX
+
+**CD Writer LX** is a self-hosted, Dockerized **CD / Optical Disc Archiver** (supporting single-layer **CD-R**, **DVD-5**, and **BD-25** media) designed to organize large anime and media collections into ready-to-burn optical disc compilations and ready-to-print circular disc covers.
+
+It scans your local collection, fetches missing high-resolution posters and transparent clearlogos, computes episode-safe and franchise-contiguous disc layouts with live capacity tracking, and exports native Windows **CDBurnerXP (`.dxp`)** burn projects alongside **Epson Photo+ (`.etdx`)** disc label files.
+
+> [!NOTE]
+> **Project Status:** Initial repository setup & architecture planning phase. Complete technical specifications live in [`docs/`](docs/00_MASTER_PLAN.md); backend, frontend, and Docker implementation will follow the milestones in [`docs/06_DOCKER_AND_BUILD_TASKS.md`](docs/06_DOCKER_AND_BUILD_TASKS.md).
+
+---
+
+## Key Planned Features
+
+### 1. Single-Layer Optical Media Only
+- **CD-R (700 MB)** — Default usable limit: `700,000,000 B` (~667.6 MiB)
+- **DVD-R / DVD+R / DVD-5 (4.7 GB)** — Default usable limit: `4,620,000,000 B` (~4.30 GiB)
+- **BD-R / BD-25 (25 GB)** — Default usable limit: `24,200,000,000 B` (~22.54 GiB)
+- Flexible disc combinations (`1 DVD`, `2 DVD`, `1 DVD + 1 CD`, `1 BD`, custom mixes) with configurable safety margins and an automatic **Combo Suggester** ranked by fill efficiency.
+
+### 2. Collection Scanner & Natural Episode Sorter
+- Parses folders structured as `<Primary Title> [(<Alternate Title>)] [<Season / Special / OVA / Movie>]` (defaulting to Season 1 when no suffix is present).
+- Handles nested release-group directories, flags empty folders, and excludes local `cd/` artwork folders from disc payloads and byte calculations.
+- Extracts natural episode numbers across mixed naming formats (`1.mkv`, `S01E01`, `1x02`, `EP.1`, `episode-11`, `OVA`, `Special`) so episodes always sort in true playback order rather than raw lexicographical order.
+
+### 3. Episode-Safe, Franchise-Contiguous Disc Planner
+- **Strict Episode Ordering:** Episodes are never reordered or skipped to squeeze smaller files forward.
+- **Episode-Boundary Cutoffs Only:** Disc splits occur exclusively between complete episodes.
+- **Franchise Contiguity:** Seasons of the same series remain grouped together without interleaving unrelated titles.
+- **Real-Time Capacity Metrics:** Live **Selected Size**, **Total Capacity**, **Size Remaining**, **Overflow**, **Rest of Library** totals, and **Fits!** suggestions to top up remaining disc space.
+
+### 4. Native Windows Export Formats
+- **CDBurnerXP Compilations (`.dxp`):** Generates UTF-8 (with BOM) + CRLF XML 1.0 project files matching CDBurnerXP `4.5.8.7128`, translating Docker container paths (`/media/anime/...`) to Windows host paths (`V:\Anime\...`) with optional release-subfolder flattening.
+- **Epson Photo+ Disc Labels (`.etdx`):** Generates DEFLATE ZIP+JSON disc cover projects (`1701×1701` `DL` 120mm canvas, Epson Photo+ `4.0.4.0` format) using `DL_001` (single-title), `DL_007` (dual-title vertical split), or multi-panel collages.
+  - **Interactive HTML5 Canvas Editor:** Preview and adjust artwork, spindle keep-out rings, and text layers directly in the browser.
+  - **Logo-Driven Side-Aware Styling:** Uses alpha-masked K-means clustering on transparent `.png` clearlogos with WCAG contrast pairing to style episode-range labels (`1.1 - 2.8`, `2.9 - 2.12`, `Season 2`, `Special`) to match the logo on the same side of the disc.
+
+### 5. Automated Artwork Fetcher
+Resolves external IDs via **AniList GraphQL** (using both primary and alternate titles) and cached **`Fribb/anime-lists`** mappings, then queries:
+1. **Fanart.tv API v3** (primary) — `1000×1426` posters & `800×310` transparent PNG clearlogos.
+2. **TMDB API v3** (fallback) — high-resolution textless/localized posters & PNG logos.
+3. **AniList GraphQL** (zero-key fallback) — portrait cover artwork out of the box.
+
+---
+
+## Planned Tech Stack
+
+| Layer | Technology |
+| :--- | :--- |
+| **Backend API** | Python 3.12, FastAPI, Pydantic v2, Uvicorn, `httpx`, SQLite |
+| **Image & Color Processing** | Pillow (`PIL`), NumPy |
+| **Frontend UI** | React 18, TypeScript, Vite, Tailwind CSS, Lucide Icons, HTML5 `<canvas>` |
+| **Deployment** | Multi-stage Docker (`node:20-alpine` → `python:3.12-slim`), single container on port `8080` |
+
+---
+
+## Architecture & Specification Docs
+
+The complete engineering plan is organized under [`docs/`](docs/00_MASTER_PLAN.md):
+
+| Document | Scope |
+| :--- | :--- |
+| [`00_MASTER_PLAN.md`](docs/00_MASTER_PLAN.md) | System architecture, tech stack, repository layout, core invariants, and phase roadmap. |
+| [`01_SCANNER_AND_DATA_MODEL.md`](docs/01_SCANNER_AND_DATA_MODEL.md) | Filesystem scanner, folder naming parser, franchise grouping, natural episode sorter, and data models. |
+| [`02_DISC_PLANNER_ENGINE.md`](docs/02_DISC_PLANNER_ENGINE.md) | Single-layer media capacities, selection metrics, combo suggestions, and contiguous episode-safe packing. |
+| [`03_CDBURNERXP_DXP_SPEC.md`](docs/03_CDBURNERXP_DXP_SPEC.md) | Reverse-engineered CDBurnerXP `.dxp` XML schema (UTF-8 BOM, CRLF) and Windows path translation. |
+| [`04_EPSON_ETDX_COVER_SPEC.md`](docs/04_EPSON_ETDX_COVER_SPEC.md) | Reverse-engineered Epson Photo+ `.etdx` ZIP+JSON schema (`DL_001`, `DL_007`), K-means color extraction, and label rules. |
+| [`05_UI_AND_API_SPEC.md`](docs/05_UI_AND_API_SPEC.md) | FastAPI REST endpoints, React workspace views, Cover Studio canvas, Artwork Picker, and Settings drawer. |
+| [`06_DOCKER_AND_BUILD_TASKS.md`](docs/06_DOCKER_AND_BUILD_TASKS.md) | Multi-stage Dockerfile, `docker-compose.yml`, ordered build milestones, and verification tests. |
+| [`07_ARTWORK_FETCHER_SPEC.md`](docs/07_ARTWORK_FETCHER_SPEC.md) | AniList + Fribb ID mapping, Fanart.tv v3, TMDB fallback, caching, and bulk-fetch queue. |
+
+---
+
+## Target Repository Structure
+
+Once all milestones in [`docs/06_DOCKER_AND_BUILD_TASKS.md`](docs/06_DOCKER_AND_BUILD_TASKS.md) are implemented, the repository will follow this layout:
+
+```text
+CD Writer LX/
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+├── .gitignore
+├── LICENSE
+├── README.md
+├── docs/                           # Architecture & specification documents (00–07)
+├── backend/                        # FastAPI service, scanner, planner, .dxp/.etdx generators & tests
+└── frontend/                       # React + TypeScript + Vite + Tailwind web UI
+```
+
+---
+
+## Implementation Roadmap
+
+1. **Milestone 1:** Project scaffolding, configuration, SQLite persistence, and Pydantic data models.
+2. **Milestone 2:** Structured folder-name parser, natural episode parser/sorter, directory scanner, and parser tests.
+3. **Milestone 3:** Single-layer disc planner engine, combo recommender, and packing tests.
+4. **Milestone 4:** CDBurnerXP `.dxp` XML generator and Windows path translation tests.
+5. **Milestone 5:** PNG logo color extractor and Epson Photo+ `.etdx` generator (`DL_001` & `DL_007`).
+6. **Milestone 6:** Automated artwork fetcher (AniList, Fribb ID map, Fanart.tv, TMDB) and bulk fetch job.
+7. **Milestone 7:** FastAPI REST routers and React/Tailwind interactive workspace + Canvas cover studio.
+8. **Milestone 8:** Multi-stage Docker packaging, `docker-compose.yml`, and end-to-end verification.
+
+---
+
+## License
+
+Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) for the full license text.
