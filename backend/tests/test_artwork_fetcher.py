@@ -7,7 +7,7 @@ import httpx
 from PIL import Image
 
 from app.db.store import AppSettings, AppStore
-from app.models.library import AnimeFranchise, SeasonEntry
+from app.models.library import AnimeFranchise, LibraryIndex, SeasonEntry
 from app.services.artwork_fetcher import ArtworkFetcher
 
 
@@ -379,5 +379,73 @@ def test_cross_provider_english_logo_priority_and_background_select_job(tmp_path
             assert refreshed_calls == [True]
             assert (cfg / "artwork" / fr.id / "poster.jpg").is_file()
             assert (cfg / "artwork" / fr.id / "logo.png").is_file()
+
+    asyncio.run(run())
+
+
+def test_artwork_fetcher_cancel_bulk_and_select_jobs(tmp_path: Path):
+    cfg = tmp_path / "config"
+    anime_root = tmp_path / "anime"
+    anime_root.mkdir()
+    store = AppStore(cfg / "app.db")
+    (cfg / "cache").mkdir(parents=True)
+    (cfg / "cache" / "anime-list-full.json").write_text("[]", encoding="utf-8")
+
+    jpg_data = _jpg_bytes()
+    requested_titles: list[str] = []
+
+    class _SlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "graphql.anilist.co" in url:
+                body = json.loads(request.content.decode("utf-8"))
+                q = body.get("variables", {}).get("search", "")
+                requested_titles.append(q)
+                await asyncio.sleep(0.08)
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "Page": {
+                                "media": [
+                                    {
+                                        "id": len(requested_titles) + 500,
+                                        "idMal": len(requested_titles) + 600,
+                                        "format": "TV",
+                                        "title": {"english": q, "romaji": q},
+                                        "synonyms": [],
+                                        "coverImage": {"extraLarge": f"https://img.example/{len(requested_titles)}.jpg"},
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            if "img.example/" in url:
+                await asyncio.sleep(0.08)
+                return httpx.Response(200, content=jpg_data)
+            return httpx.Response(404)
+
+    franchises = [
+        _make_franchise(fid=f"fr_show_{idx}", title=f"Show {idx}", season_dir=str(anime_root / f"Show {idx}"))
+        for idx in range(1, 5)
+    ]
+    lib = LibraryIndex(scanned_at="2026-01-01T00:00:00Z", container_root=str(anime_root), franchises=franchises)
+
+    async def run():
+        async with httpx.AsyncClient(transport=_SlowTransport()) as client:
+            fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
+            job_id = fetcher.start_bulk_fetch(lib, AppSettings())
+            await asyncio.sleep(0.22)
+            cancelled = fetcher.cancel_job(job_id)
+            assert cancelled is not None
+            assert cancelled.status == "cancelled"
+            await asyncio.sleep(0.08)
+            job = fetcher.bulk_jobs[job_id]
+            assert job.status == "cancelled"
+            assert job.active_franchise_ids == []
+            assert job.current_franchise_id is None
+            assert job.completed < len(franchises)
+            assert len(requested_titles) < len(franchises)
 
     asyncio.run(run())

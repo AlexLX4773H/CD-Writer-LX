@@ -127,6 +127,13 @@ async def start_bulk_artwork_fetch(container: AppContainer = Depends(get_contain
     return {"job_id": job_id}
 
 
+@router.get("/jobs", response_model=list[BulkFetchStatus])
+def list_artwork_jobs(
+    container: AppContainer = Depends(get_container),
+) -> list[BulkFetchStatus]:
+    return container.fetcher.list_jobs()
+
+
 @router.get("/jobs/{job_id}", response_model=BulkFetchStatus)
 def get_bulk_artwork_job(
     job_id: str,
@@ -135,6 +142,17 @@ def get_bulk_artwork_job(
     job = container.fetcher.bulk_jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Bulk job not found")
+    return job
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=BulkFetchStatus)
+def cancel_artwork_job(
+    job_id: str,
+    container: AppContainer = Depends(get_container),
+) -> BulkFetchStatus:
+    job = container.fetcher.cancel_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Artwork job not found")
     return job
 
 

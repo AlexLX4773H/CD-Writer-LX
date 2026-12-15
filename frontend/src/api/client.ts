@@ -12,6 +12,7 @@ import type {
   PlannedDisc,
   RecommendedCompilation,
   SettingsPublicResponse,
+  SettingsStatsResponse,
   SettingsUpdatePayload,
 } from "../types";
 
@@ -126,6 +127,11 @@ export const api = {
   getBulkJob: (jobId: string) =>
     apiJson<BulkFetchStatus>(`/api/artwork/jobs/${encodeURIComponent(jobId)}`),
 
+  cancelArtworkJob: (jobId: string) =>
+    apiJson<BulkFetchStatus>(`/api/artwork/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+    }),
+
   testConnection: (provider: string, apiKey: string, clientKey = "") =>
     apiJson<{ ok: boolean; message: string }>("/api/artwork/test-connection", {
       method: "POST",
@@ -233,6 +239,8 @@ export const api = {
     }),
 
   getSettings: () => apiJson<SettingsPublicResponse>("/api/settings"),
+
+  getSettingsStats: () => apiJson<SettingsStatsResponse>("/api/settings/stats"),
 
   updateSettings: (payload: SettingsUpdatePayload) =>
     apiJson<SettingsPublicResponse>("/api/settings", {

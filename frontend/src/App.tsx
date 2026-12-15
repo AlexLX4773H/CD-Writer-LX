@@ -163,6 +163,7 @@ export default function App() {
     [artJobs]
   );
   const runningJobIdsKey = runningArtJobs.map((j) => j.job_id).join(",");
+  const [cancellingJobIds, setCancellingJobIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     if (!runningJobIdsKey) return;
@@ -273,6 +274,60 @@ export default function App() {
     setArtJobs((prev) => [...prev.filter((j) => j.status === "running" || j.job_id === job.job_id), job]);
   };
 
+  const handleCancelArtworkJob = async (jobId: string) => {
+    setCancellingJobIds((prev) => {
+      const next = new Set(prev);
+      next.add(jobId);
+      return next;
+    });
+    try {
+      const updated = await api.cancelArtworkJob(jobId);
+      setArtJobs((prev) => prev.map((j) => (j.job_id === jobId ? updated : j)));
+      if (updated.succeeded > 0 || updated.completed > 0) {
+        setArtCacheBust((n) => n + 1);
+        const lib = await api.getLibrary();
+        setLibrary(lib);
+      }
+    } catch {
+      // Polling reconciles final status
+    } finally {
+      setCancellingJobIds((prev) => {
+        const next = new Set(prev);
+        next.delete(jobId);
+        return next;
+      });
+    }
+  };
+
+  const handleCancelAllArtworkJobs = async () => {
+    const ids = runningArtJobs.map((j) => j.job_id);
+    if (ids.length === 0) return;
+    setCancellingJobIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      return next;
+    });
+    try {
+      const updatedList = await Promise.all(ids.map((id) => api.cancelArtworkJob(id)));
+      setArtJobs((prev) =>
+        prev.map((j) => updatedList.find((u) => u.job_id === j.job_id) ?? j)
+      );
+      if (updatedList.some((u) => u.succeeded > 0 || u.completed > 0)) {
+        setArtCacheBust((n) => n + 1);
+        const lib = await api.getLibrary();
+        setLibrary(lib);
+      }
+    } catch {
+      // Polling reconciles final status
+    } finally {
+      setCancellingJobIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+    }
+  };
+
   const handleArtworkSaved = async () => {
     setArtCacheBust((n) => n + 1);
     const lib = await api.getLibrary();
@@ -300,20 +355,24 @@ export default function App() {
     if (artJobs.length === 0) return null;
     const total = Math.max(1, artJobs.reduce((acc, j) => acc + Math.max(1, j.total), 0));
     const completed = artJobs.reduce(
-      (acc, j) => acc + (j.status === "running" ? j.completed : Math.max(1, j.total)),
+      (acc, j) => acc + (j.status === "completed" ? Math.max(1, j.total) : j.completed),
       0
     );
     const pct = Math.min(100, Math.round((completed / total) * 100));
     const allWarnings = artJobs.flatMap((j) => j.warnings ?? []);
     const allErrors = artJobs.flatMap((j) => j.errors ?? []);
+    const hasCancelled = artJobs.some((j) => j.status === "cancelled");
     const label =
       runningArtJobs.length > 0
         ? runningArtJobs
             .map((j) => `${j.current_anime || "Artwork"} (${j.stage || `${j.completed}/${j.total}`})`)
             .join(" · ")
-        : `Completed ${artJobs.length} artwork task${artJobs.length === 1 ? "" : "s"}`;
+        : hasCancelled
+          ? `Cancelled artwork fetch (${completed}/${total} completed — kept saved art)`
+          : `Completed ${artJobs.length} artwork task${artJobs.length === 1 ? "" : "s"}`;
     return {
       isRunning: runningArtJobs.length > 0,
+      hasCancelled,
       pct,
       completed,
       total,
@@ -346,11 +405,17 @@ export default function App() {
               <div className="flex items-center gap-2 min-w-0">
                 {progressTotals.isRunning ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--bd-accent)]" />
+                ) : progressTotals.hasCancelled ? (
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--warn-ink)" }} />
                 ) : (
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ok-ink)" }} />
                 )}
                 <span className="font-semibold text-[var(--ink-primary)] truncate">
-                  {progressTotals.isRunning ? "Fetching Artwork in Background:" : "Artwork Tasks:"}
+                  {progressTotals.isRunning
+                    ? "Fetching Artwork in Background:"
+                    : progressTotals.hasCancelled
+                      ? "Artwork Job Cancelled:"
+                      : "Artwork Tasks:"}
                 </span>
                 <span className="text-[var(--ink-secondary)] truncate">{progressTotals.label}</span>
               </div>
@@ -358,7 +423,18 @@ export default function App() {
                 <span className="text-[11px] font-semibold text-[var(--bd-ink)]">
                   {progressTotals.completed}/{progressTotals.total} ({progressTotals.pct}%)
                 </span>
-                {!progressTotals.isRunning && (
+                {progressTotals.isRunning ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelAllArtworkJobs()}
+                    disabled={runningArtJobs.every((j) => cancellingJobIds.has(j.job_id))}
+                    className="inline-flex items-center gap-1 rounded border border-red-500/80 bg-red-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+                    title={runningArtJobs.length > 1 ? "Cancel all running artwork jobs" : "Cancel artwork job"}
+                  >
+                    <X className="h-3 w-3" />
+                    {runningArtJobs.length > 1 ? "Cancel All" : "Cancel"}
+                  </button>
+                ) : (
                   <button
                     type="button"
                     onClick={() => setArtJobs([])}
@@ -370,6 +446,28 @@ export default function App() {
                 )}
               </div>
             </div>
+
+            {runningArtJobs.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {runningArtJobs.map((job) => (
+                  <span
+                    key={job.job_id}
+                    className="inline-flex items-center gap-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-0.5 text-[10px] text-[var(--ink-secondary)]"
+                  >
+                    <span className="truncate max-w-[180px]">{job.current_anime || "Artwork"}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelArtworkJob(job.job_id)}
+                      disabled={cancellingJobIds.has(job.job_id)}
+                      className="rounded p-0.5 text-red-400 hover:bg-red-600 hover:text-white disabled:opacity-40"
+                      title="Cancel this job"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
 
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
               <div

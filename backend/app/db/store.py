@@ -412,6 +412,15 @@ class AppStore:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM cover_configs WHERE plan_disc_key = ?", (plan_disc_key,))
 
+    def get_db_stats(self) -> dict[str, int]:
+        with self._lock, self._connect() as conn:
+            ext_row = conn.execute("SELECT COUNT(*) FROM external_ids").fetchone()
+            cov_row = conn.execute("SELECT COUNT(*) FROM cover_configs").fetchone()
+        return {
+            "external_ids_mapped_count": int(ext_row[0]) if ext_row is not None else 0,
+            "saved_cover_overrides_count": int(cov_row[0]) if cov_row is not None else 0,
+        }
+
     def get_meta(self, key: str) -> Any | None:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()

@@ -62,7 +62,7 @@ class ArtworkCandidatesResponse(BaseModel):
 class BulkFetchStatus(BaseModel):
     job_id: str
     job_kind: Literal["bulk", "select"] = "bulk"
-    status: Literal["running", "completed", "failed"] = "running"
+    status: Literal["running", "completed", "failed", "cancelled"] = "running"
     total: int = 0
     completed: int = 0
     succeeded: int = 0
@@ -113,6 +113,28 @@ class ArtworkFetcher:
         self._fribb_by_anilist: dict[int, dict] | None = None
         self._fribb_by_mal: dict[int, dict] | None = None
         self.bulk_jobs: dict[str, BulkFetchStatus] = {}
+        self._job_tasks: dict[str, asyncio.Task[None]] = {}
+        self._cancelled_jobs: set[str] = set()
+
+    def list_jobs(self) -> list[BulkFetchStatus]:
+        return list(self.bulk_jobs.values())
+
+    def cancel_job(self, job_id: str) -> BulkFetchStatus | None:
+        job = self.bulk_jobs.get(job_id)
+        if job is None:
+            return None
+        if job.status == "running":
+            self._cancelled_jobs.add(job_id)
+            job.status = "cancelled"
+            job.stage = f"Cancelling ({job.completed}/{job.total})..."
+            job.current_anime = None
+            job.current_franchise_id = None
+            job.current_season_id = None
+            job.active_franchise_ids = []
+            task = self._job_tasks.get(job_id)
+            if task is not None and not task.done():
+                task.cancel()
+        return job
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._injected_client is not None:
@@ -811,7 +833,7 @@ class ArtworkFetcher:
             stage="Starting artwork download...",
         )
         self.bulk_jobs[job_id] = status
-        asyncio.create_task(
+        task = asyncio.create_task(
             self._run_select_job(
                 job_id=job_id,
                 franchise=franchise,
@@ -825,6 +847,7 @@ class ArtworkFetcher:
                 on_library_refresh=on_library_refresh,
             )
         )
+        self._job_tasks[job_id] = task
         return status
 
     async def _run_select_job(
@@ -842,7 +865,12 @@ class ArtworkFetcher:
     ) -> None:
         job = self.bulk_jobs[job_id]
         try:
+            if job_id in self._cancelled_jobs:
+                raise asyncio.CancelledError
+
             def _on_prog(done: int, total: int, stage_msg: str) -> None:
+                if job_id in self._cancelled_jobs:
+                    raise asyncio.CancelledError
                 job.completed = done
                 job.total = max(1, total)
                 job.stage = stage_msg
@@ -858,6 +886,8 @@ class ArtworkFetcher:
                 provider=provider,
                 progress_callback=_on_prog,
             )
+            if job_id in self._cancelled_jobs:
+                raise asyncio.CancelledError
             job.warnings.extend(warnings)
             job.stage = "Updating library..."
             if on_library_refresh is not None:
@@ -866,14 +896,22 @@ class ArtworkFetcher:
             job.succeeded = 1
             job.stage = "Done"
             job.status = "completed"
+        except asyncio.CancelledError:
+            job.status = "cancelled"
+            job.stage = f"Cancelled ({job.completed}/{job.total})"
+            if on_library_refresh is not None and job.completed > 0:
+                on_library_refresh()
         except Exception as exc:
             job.failed = 1
             job.errors.append(f"{job.current_anime or franchise.primary_title}: {exc}")
             job.status = "failed"
         finally:
+            job.current_anime = None
             job.current_franchise_id = None
             job.current_season_id = None
             job.active_franchise_ids = []
+            self._job_tasks.pop(job_id, None)
+            self._cancelled_jobs.discard(job_id)
 
     def start_bulk_fetch(
         self,
@@ -900,7 +938,8 @@ class ArtworkFetcher:
             stage="Starting bulk artwork fetch...",
         )
         self.bulk_jobs[job_id] = status
-        asyncio.create_task(self._run_bulk_job(job_id, tasks, settings, on_library_refresh=on_library_refresh))
+        task = asyncio.create_task(self._run_bulk_job(job_id, tasks, settings, on_library_refresh=on_library_refresh))
+        self._job_tasks[job_id] = task
         return job_id
 
     async def _run_bulk_job(
@@ -913,6 +952,8 @@ class ArtworkFetcher:
         job = self.bulk_jobs[job_id]
         try:
             for idx, (franchise, season_id) in enumerate(targets, start=1):
+                if job_id in self._cancelled_jobs:
+                    raise asyncio.CancelledError
                 season_obj = next((s for s in franchise.seasons if s.id == season_id), None) if season_id else None
                 job.current_anime = season_obj.folder_name if season_obj else franchise.primary_title
                 job.current_franchise_id = franchise.id
@@ -921,6 +962,8 @@ class ArtworkFetcher:
                 job.stage = f"Searching {job.current_anime}"
                 try:
                     cands = await self.get_candidates(franchise, settings, season_id=season_id)
+                    if job_id in self._cancelled_jobs:
+                        raise asyncio.CancelledError
                     if season_id and season_obj:
                         best_poster = cands.posters[0] if cands.posters else None
                         best_logo = cands.logos[0] if (not season_obj.artwork.logo_png and cands.logos) else None
@@ -943,23 +986,40 @@ class ArtworkFetcher:
                     else:
                         job.failed += 1
                         job.errors.append(f"No matching artwork found for {job.current_anime}")
+                    job.completed += 1
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     job.failed += 1
                     job.errors.append(f"{job.current_anime}: {exc}")
-                finally:
                     job.completed += 1
                 if on_library_refresh is not None and (idx % 5 == 0 or idx == len(targets)):
                     on_library_refresh()
                 await asyncio.sleep(0.35)
+            if job_id in self._cancelled_jobs:
+                raise asyncio.CancelledError
             job.current_anime = None
             job.current_franchise_id = None
             job.current_season_id = None
             job.active_franchise_ids = []
             job.stage = "Done"
             job.status = "completed"
+        except asyncio.CancelledError:
+            job.current_anime = None
+            job.current_franchise_id = None
+            job.current_season_id = None
+            job.active_franchise_ids = []
+            job.status = "cancelled"
+            job.stage = f"Cancelled ({job.completed}/{job.total})"
+            if on_library_refresh is not None and job.succeeded > 0:
+                on_library_refresh()
         except Exception as exc:
+            job.current_anime = None
             job.current_franchise_id = None
             job.current_season_id = None
             job.active_franchise_ids = []
             job.status = "failed"
             job.errors.append(str(exc))
+        finally:
+            self._job_tasks.pop(job_id, None)
+            self._cancelled_jobs.discard(job_id)

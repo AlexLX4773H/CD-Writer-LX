@@ -7,6 +7,7 @@ from PIL import Image, ImageDraw
 
 from app.deps import AppContainer
 from app.main import create_app
+from app.models.library import ExternalIds
 
 
 def _seed_sample_library(anime_root: Path) -> None:
@@ -306,3 +307,97 @@ def test_bd_asset_and_per_disc_reset_and_uncensored_cover(tmp_path: Path):
     sel_job = r_sel.json()
     assert sel_job["job_kind"] == "select"
     assert sel_job["job_id"].startswith("artjob_")
+
+
+def test_artwork_job_cancel_and_settings_stats(tmp_path: Path):
+    anime_root = tmp_path / "anime"
+    cfg_root = tmp_path / "config"
+    exp_root = tmp_path / "exports"
+
+    s1 = anime_root / "Show Alpha U"
+    s1.mkdir(parents=True)
+    (s1 / "Show Alpha - 01.mkv").write_bytes(b"a" * 200_000)
+    (s1 / "cd").mkdir()
+    Image.new("RGB", (600, 900), (20, 40, 80)).save(s1 / "cd" / "poster.jpg")
+    Image.new("RGBA", (400, 150), (200, 30, 30, 255)).save(s1 / "cd" / "logo.png")
+
+    s2 = anime_root / "Show Beta"
+    s2.mkdir(parents=True)
+    (s2 / "Show Beta - 01.mkv").write_bytes(b"b" * 300_000)
+
+    container = AppContainer(anime_root=anime_root, config_root=cfg_root, export_root=exp_root)
+    client = TestClient(create_app(container=container))
+
+    lib = client.get("/api/library").json()
+    assert lib["total_franchises"] == 2
+    fr_beta = next(f for f in lib["franchises"] if "Beta" in f["primary_title"])
+
+    # Seed artwork cache, custom art, Fribb cache, external IDs, cover config, and export
+    art_dir = cfg_root / "artwork" / fr_beta["id"]
+    art_dir.mkdir(parents=True)
+    Image.new("RGB", (800, 1200), (10, 20, 30)).save(art_dir / "poster.jpg")
+    Image.new("RGBA", (500, 200), (10, 200, 30, 255)).save(art_dir / "logo.png")
+    (art_dir / "meta.json").write_text('{"provider": "fanart"}', encoding="utf-8")
+
+    custom_dir = cfg_root / "custom_art" / fr_beta["id"]
+    custom_dir.mkdir(parents=True)
+    Image.new("RGB", (500, 700), (5, 5, 5)).save(custom_dir / "custom.jpg")
+
+    cache_dir = cfg_root / "cache"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "anime-list-full.json").write_text("[]", encoding="utf-8")
+
+    container.store.save_external_ids(fr_beta["id"], ExternalIds(anilist_id=12345))
+
+    plan = client.post(
+        "/api/plan/compute",
+        json={"selected_season_ids": [fr_beta["seasons"][0]["id"]], "discs": ["CD"]},
+    ).json()
+    cov = client.post(
+        "/api/covers/default",
+        json={"disc": plan["discs"][0], "plan_id": plan["plan_id"]},
+    ).json()
+    client.put(f"/api/covers/{plan['plan_id']}/1", json=cov)
+    client.post("/api/export/dxp", json={"plan": plan, "job_name": "stats_batch"})
+
+    # Job cancel endpoint (404 for unknown, 200 cancelled for known running job)
+    assert client.post("/api/artwork/jobs/unknown_job/cancel").status_code == 404
+
+    r_sel = client.post(
+        f"/api/artwork/select-job/{fr_beta['id']}",
+        json={"poster_url": "https://127.0.0.1:9/slow.jpg", "provider": "tmdb"},
+    )
+    assert r_sel.status_code == 200
+    job_id = r_sel.json()["job_id"]
+    r_cancel = client.post(f"/api/artwork/jobs/{job_id}/cancel")
+    assert r_cancel.status_code == 200
+    assert r_cancel.json()["status"] == "cancelled"
+    assert r_cancel.json()["active_franchise_ids"] == []
+
+    # Verify stats endpoint reports accurate counts and never touches anime_root
+    snap_before = sorted(str(p.relative_to(anime_root)) for p in anime_root.rglob("*"))
+    r_stats = client.get("/api/settings/stats")
+    assert r_stats.status_code == 200
+    stats = r_stats.json()
+    snap_after = sorted(str(p.relative_to(anime_root)) for p in anime_root.rglob("*"))
+    assert snap_before == snap_after
+
+    assert stats["cached_posters_count"] == 1
+    assert stats["cached_posters_bytes"] > 0
+    assert stats["cached_logos_count"] == 1
+    assert stats["cached_logos_bytes"] > 0
+    assert stats["cached_meta_count"] == 1
+    assert stats["custom_art_files_count"] == 1
+    assert stats["custom_art_bytes"] > 0
+    assert stats["fribb_cache_present"] is True
+    assert stats["fribb_cache_bytes"] == 2
+    assert stats["db_size_bytes"] > 0
+    assert stats["exports_job_count"] >= 1
+    assert stats["exports_total_bytes"] > 0
+    assert stats["total_franchises"] == 2
+    assert stats["uncensored_franchises_count"] == 1
+    assert stats["external_ids_mapped_count"] == 1
+    assert stats["saved_cover_overrides_count"] == 1
+    assert len(stats["roots"]) == 1
+    assert stats["roots"][0]["exists"] is True
+    assert stats["roots"][0]["writable"] is True

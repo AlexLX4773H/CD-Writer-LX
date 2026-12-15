@@ -267,10 +267,54 @@ export interface ArtworkCandidatesResponse {
   notes: string[];
 }
 
+export interface RootStorageStat {
+  id: string;
+  label: string;
+  container_path: string;
+  windows_host_root: string;
+  enabled: boolean;
+  exists: boolean;
+  writable: boolean;
+}
+
+export interface SettingsStatsResponse {
+  cached_posters_count: number;
+  cached_posters_bytes: number;
+  cached_logos_count: number;
+  cached_logos_bytes: number;
+  cached_meta_count: number;
+  cached_franchise_dirs: number;
+  cached_season_dirs: number;
+  artwork_cache_total_bytes: number;
+  custom_art_files_count: number;
+  custom_art_bytes: number;
+  fribb_cache_present: boolean;
+  fribb_cache_bytes: number;
+  db_size_bytes: number;
+  total_config_bytes: number;
+  exports_job_count: number;
+  exports_file_count: number;
+  exports_total_bytes: number;
+  total_franchises: number;
+  total_seasons: number;
+  total_episodes: number;
+  total_library_bytes: number;
+  franchises_full_art: number;
+  franchises_partial_art: number;
+  franchises_missing_art: number;
+  seasons_local_cd_art: number;
+  seasons_fetched_art: number;
+  seasons_custom_art: number;
+  uncensored_franchises_count: number;
+  external_ids_mapped_count: number;
+  saved_cover_overrides_count: number;
+  roots: RootStorageStat[];
+}
+
 export interface BulkFetchStatus {
   job_id: string;
   job_kind?: "bulk" | "select";
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "cancelled";
   total: number;
   completed: number;
   succeeded: number;
