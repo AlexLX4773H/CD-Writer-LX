@@ -339,6 +339,14 @@ export default function App() {
     await recomputePlan();
   };
 
+  const handleArtworkCacheCleared = async () => {
+    setArtJobs([]);
+    lastDiscSigRef.current = {};
+    setArtCacheBust((n) => n + 1);
+    const lib = await api.getLibrary();
+    setLibrary(lib);
+  };
+
   const fetchingFranchiseIds = useMemo(() => {
     const set = new Set<string>();
     for (const j of runningArtJobs) {
@@ -637,6 +645,7 @@ export default function App() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         onSaved={() => void handleSettingsSaved()}
+        onCacheCleared={() => void handleArtworkCacheCleared()}
       />
     </div>
   );

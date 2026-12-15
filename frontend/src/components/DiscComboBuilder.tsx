@@ -73,7 +73,7 @@ export function DiscComboBuilder({
             onClick={onRecommendContent}
             disabled={recommending}
             className="inline-flex items-center gap-1.5 rounded-md border border-[var(--dvd-accent)] bg-[var(--dvd-accent)] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[var(--dvd-accent-hover)] disabled:opacity-50"
-            title="Recommend optimal anime from your library to fill these discs"
+            title="Recommend optimal anime from your library to fill these discs (up to 4 anime per disc)"
           >
             {recommending ? (
               <Loader2 className="h-3 w-3 animate-spin" />

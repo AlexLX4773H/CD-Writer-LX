@@ -87,6 +87,9 @@ export function DiscPlanView({
           <span className="text-xs font-bold text-[var(--dvd-ink)]">
             Recommended Compilations for {comboTitle}
           </span>
+          <span className="rounded border border-[var(--dvd-border)] bg-[var(--bg-card)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
+            Max 4 anime per disc
+          </span>
         </div>
 
         <div className="flex items-center gap-3">

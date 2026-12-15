@@ -8,9 +8,10 @@ interface SettingsDrawerProps {
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
+  onCacheCleared?: () => void;
 }
 
-export function SettingsDrawer({ open, onClose, onSaved }: SettingsDrawerProps) {
+export function SettingsDrawer({ open, onClose, onSaved, onCacheCleared }: SettingsDrawerProps) {
   const [settings, setSettings] = useState<SettingsPublicResponse | null>(null);
   const [animeRoots, setAnimeRoots] = useState<AnimeRootMapping[]>([]);
   const [cdBytes, setCdBytes] = useState(700_000_000);
@@ -180,7 +181,7 @@ export function SettingsDrawer({ open, onClose, onSaved }: SettingsDrawerProps) 
         </div>
 
         {activeTab === "stats" ? (
-          <SettingsStatsPanel />
+          <SettingsStatsPanel onCacheCleared={onCacheCleared} />
         ) : (
         <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
           {/* Multi-Folder Anime Source Roots */}

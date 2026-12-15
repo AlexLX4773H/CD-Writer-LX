@@ -57,6 +57,13 @@ _RE_INTERNAL_SUBDIR = re.compile(
 _RE_SUBFOLDER_SEASON = re.compile(r"^(?:Season|Part|Cour)\s*(?P<num>\d+)$", re.IGNORECASE)
 _RE_LEVEL_TAIL = re.compile(r"^(?:Level|Season|Part|Cour)\s+(?P<num>\d+)$", re.IGNORECASE)
 _RE_TRAILING_UNCENSORED = re.compile(r"^(?P<head>.+?)\s+U$")
+_RE_OVA_WORDS = re.compile(r"\b(?:ova|oad)s?\b", re.IGNORECASE)
+_RE_MOVIE_WORDS = re.compile(r"\b(?:movie|film|theatrical)\b", re.IGNORECASE)
+_RE_NON_MOVIE_SPECIAL_WORDS = re.compile(
+    r"\b(?:specials?|ova|oad|4-koma|petit|mini|break\s+time|extras?|nc|teaser|pv)\b",
+    re.IGNORECASE,
+)
+_LETTER_SEASON_MAP: dict[str, int] = {"R": 2, "S": 2, "T": 3, "Z": 2}
 
 
 @dataclass
@@ -75,6 +82,20 @@ def normalize_key(text: str) -> str:
     """Canonical lowercase alphanumeric key for franchise matching."""
     cleaned = text.replace("’", "'").replace("`", "'").replace("“", '"').replace("”", '"')
     return re.sub(r"[^a-z0-9]+", "", cleaned.lower())
+
+
+def _word_tokens(text: str) -> tuple[str, ...]:
+    """Word-boundary alphanumeric tokens for safe franchise prefix matching."""
+    cleaned = text.replace("’", "'").replace("`", "'").replace("“", '"').replace("”", '"')
+    return tuple(re.findall(r"[a-z0-9]+", cleaned.lower()))
+
+
+def _extract_tail_after_tokens(text: str, prefix_len: int) -> str:
+    cleaned = text.replace("’", "'").replace("`", "'")
+    spans = list(re.finditer(r"[a-z0-9]+", cleaned, re.IGNORECASE))
+    if len(spans) <= prefix_len or prefix_len <= 0:
+        return ""
+    return text[spans[prefix_len - 1].end() :].strip(" -–—:·")
 
 
 def stable_id(prefix: str, value: str) -> str:
@@ -479,6 +500,10 @@ def scan_library(
         for rcfg, rpath, bucket, sdir in season_targets
     ]
     known_prefix_keys: dict[str, tuple[str, str | None]] = {}
+    known_by_tokens: dict[tuple[str, ...], tuple[str, str | None]] = {}
+    base_season1_tokens: set[tuple[str, ...]] = set()
+    suffix_children_counts: dict[tuple[str, ...], int] = {}
+
     for _, _, _, _, parsed in parsed_items:
         if not parsed.unmatched_tail:
             k = normalize_key(parsed.primary_title)
@@ -489,8 +514,28 @@ def scan_library(
                 if combo:
                     known_prefix_keys[combo] = (parsed.primary_title, parsed.alternate_title)
 
-    # Pass 2: prefix match for trailing subtitles like "Youjo Senki (Saga of Tanya the Evil) Operation Desert Pasta"
-    # or unparenthesized season-like tails such as "<Show> Level 2" when "<Show>" is in the library.
+            toks = _word_tokens(parsed.primary_title)
+            if toks:
+                if parsed.kind == "season" and parsed.season_number == 1:
+                    base_season1_tokens.add(toks)
+                    known_by_tokens[toks] = (parsed.primary_title, parsed.alternate_title)
+                else:
+                    suffix_children_counts[toks] = suffix_children_counts.get(toks, 0) + 1
+                    known_by_tokens.setdefault(toks, (parsed.primary_title, parsed.alternate_title))
+
+    standalone_subfranchises = {
+        tok for tok in base_season1_tokens if suffix_children_counts.get(tok, 0) >= 1
+    }
+    eligible_parent_tokens = [
+        tok
+        for tok in known_by_tokens
+        if tok in base_season1_tokens or suffix_children_counts.get(tok, 0) >= 2
+    ]
+    eligible_parent_tokens.sort(key=len, reverse=True)
+
+    # Pass 2: prefix match for trailing subtitles like "Youjo Senki (Saga of Tanya the Evil) Operation Desert Pasta",
+    # unparenthesized lettered seasons ("Himouto! Umaru-chan R Season 2", "Umaru-chan S Specials", "<Show> R"),
+    # and standalone named movies/specials ("Overlord The Sacred Kingdom", "Spy x Family Code White").
     resolved_items: list[tuple[AnimeRootMapping, Path, str, Path, ParsedFolderName]] = []
     for rcfg, rpath, bucket, sdir, parsed in parsed_items:
         if parsed.unmatched_tail and parsed.base_prefix_raw:
@@ -516,20 +561,76 @@ def scan_library(
                         special_subtitle=parsed.unmatched_tail,
                         is_uncensored=parsed.is_uncensored,
                     )
-        elif not parsed.unmatched_tail and parsed.kind == "season" and parsed.season_number == 1:
-            plain_lvl = re.match(r"^(?P<base>.+?)\s+(?:Level)\s+(?P<num>\d+)$", parsed.primary_title, re.IGNORECASE)
-            if plain_lvl:
-                base_parsed = parse_folder_name(plain_lvl.group("base"))
-                base_key = normalize_key(base_parsed.primary_title)
-                if base_key in known_prefix_keys:
-                    canon_primary, canon_alt = known_prefix_keys[base_key]
-                    parsed = ParsedFolderName(
-                        primary_title=canon_primary,
-                        alternate_title=canon_alt or base_parsed.alternate_title,
-                        kind="season",
-                        season_number=int(plain_lvl.group("num")),
-                        is_uncensored=parsed.is_uncensored,
-                    )
+        else:
+            item_toks = _word_tokens(parsed.primary_title)
+            if item_toks and item_toks not in standalone_subfranchises:
+                matched_parent = next(
+                    (
+                        ptok
+                        for ptok in eligible_parent_tokens
+                        if len(ptok) < len(item_toks) and item_toks[: len(ptok)] == ptok
+                    ),
+                    None,
+                )
+                if matched_parent is not None:
+                    canon_primary, canon_alt = known_by_tokens[matched_parent]
+                    tail_str = _extract_tail_after_tokens(parsed.primary_title, len(matched_parent))
+                    tail_clean = tail_str.strip()
+                    has_explicit_suffix = parsed.kind != "season" or parsed.season_number > 1
+                    if has_explicit_suffix:
+                        parsed = ParsedFolderName(
+                            primary_title=canon_primary,
+                            alternate_title=canon_alt or parsed.alternate_title,
+                            kind=parsed.kind,
+                            season_number=parsed.season_number,
+                            special_subtitle=tail_clean or parsed.special_subtitle,
+                            is_uncensored=parsed.is_uncensored,
+                        )
+                    elif tail_clean and _RE_OVA_WORDS.search(tail_clean):
+                        parsed = ParsedFolderName(
+                            primary_title=canon_primary,
+                            alternate_title=canon_alt or parsed.alternate_title,
+                            kind="ova",
+                            season_number=90,
+                            special_subtitle=tail_clean,
+                            is_uncensored=parsed.is_uncensored,
+                        )
+                    elif tail_clean and _RE_MOVIE_WORDS.search(tail_clean):
+                        parsed = ParsedFolderName(
+                            primary_title=canon_primary,
+                            alternate_title=canon_alt or parsed.alternate_title,
+                            kind="movie",
+                            season_number=95,
+                            special_subtitle=tail_clean,
+                            is_uncensored=parsed.is_uncensored,
+                        )
+                    elif tail_clean and _RE_LEVEL_TAIL.match(tail_clean):
+                        lvl_num = int(_RE_LEVEL_TAIL.match(tail_clean).group("num"))  # type: ignore[union-attr]
+                        parsed = ParsedFolderName(
+                            primary_title=canon_primary,
+                            alternate_title=canon_alt or parsed.alternate_title,
+                            kind="season",
+                            season_number=lvl_num,
+                            is_uncensored=parsed.is_uncensored,
+                        )
+                    elif tail_clean in _LETTER_SEASON_MAP:
+                        parsed = ParsedFolderName(
+                            primary_title=canon_primary,
+                            alternate_title=canon_alt or parsed.alternate_title,
+                            kind="season",
+                            season_number=_LETTER_SEASON_MAP[tail_clean],
+                            special_subtitle=tail_clean,
+                            is_uncensored=parsed.is_uncensored,
+                        )
+                    elif tail_clean:
+                        parsed = ParsedFolderName(
+                            primary_title=canon_primary,
+                            alternate_title=canon_alt or parsed.alternate_title,
+                            kind="special",
+                            season_number=93,
+                            special_subtitle=tail_clean,
+                            is_uncensored=parsed.is_uncensored,
+                        )
         resolved_items.append((rcfg, rpath, bucket, sdir, parsed))
 
     # Build seasons grouped by franchise_id
@@ -591,8 +692,19 @@ def scan_library(
         sorted_episodes = [item[1] for item in parsed_eps]
 
         effective_kind = parsed.kind
-        if effective_kind == "season" and parsed.season_number == 1 and total_videos == 1 and explicit_count == 0:
+        effective_season_number = parsed.season_number
+        if effective_kind == "season" and effective_season_number == 1 and total_videos == 1 and explicit_count == 0:
             effective_kind = "movie"
+            effective_season_number = 95
+        elif (
+            effective_kind == "special"
+            and effective_season_number == 93
+            and total_videos == 1
+            and explicit_count == 0
+            and not _RE_NON_MOVIE_SPECIAL_WORDS.search(parsed.special_subtitle or "")
+        ):
+            effective_kind = "movie"
+            effective_season_number = 95
 
         local_bgs, local_logos = _discover_local_cd_gallery(season_dir)
         local_bg = local_bgs[0] if local_bgs else None
@@ -624,7 +736,7 @@ def scan_library(
             container_dir=season_dir.as_posix(),
             primary_title=parsed.primary_title,
             alternate_title=parsed.alternate_title,
-            season_number=parsed.season_number,
+            season_number=effective_season_number,
             kind=effective_kind,
             special_subtitle=parsed.special_subtitle,
             episodes=sorted_episodes,

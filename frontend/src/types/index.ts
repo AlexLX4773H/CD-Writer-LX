@@ -311,6 +311,12 @@ export interface SettingsStatsResponse {
   roots: RootStorageStat[];
 }
 
+export interface ClearCacheResponse {
+  removed_files: number;
+  freed_bytes: number;
+  stats: SettingsStatsResponse;
+}
+
 export interface BulkFetchStatus {
   job_id: string;
   job_kind?: "bulk" | "select";

@@ -17,6 +17,8 @@ from app.models.planner import (
     UnselectedSuggestion,
 )
 
+MAX_RECOMMENDED_ANIME_PER_DISC = 4
+
 
 @dataclass
 class _FranchiseBlock:
@@ -101,6 +103,30 @@ def _episodes_fit_tail(episodes: list[EpisodeItem], tail_caps: list[int]) -> boo
             disc_idx += 1
             used = 0
         if disc_idx >= len(tail_caps):
+            return False
+        used += ep.size_bytes
+    return True
+
+
+def _respects_tail_franchise_cap(
+    episodes: list[EpisodeItem],
+    tail_discs: list[PlannedDisc],
+    franchise_id: str,
+    max_per_disc: int = MAX_RECOMMENDED_ANIME_PER_DISC,
+) -> bool:
+    """Return True if fitting `episodes` across `tail_discs` keeps every touched disc <= `max_per_disc` titles."""
+    if not tail_discs or not episodes:
+        return False
+    disc_idx = 0
+    used = 0
+    for ep in episodes:
+        while disc_idx < len(tail_discs) and used + ep.size_bytes > tail_discs[disc_idx].remaining_bytes:
+            disc_idx += 1
+            used = 0
+        if disc_idx >= len(tail_discs):
+            return False
+        d = tail_discs[disc_idx]
+        if franchise_id not in d.distinct_franchises and len(d.distinct_franchises) >= max_per_disc:
             return False
         used += ep.size_bytes
     return True
@@ -488,13 +514,21 @@ def compute_burn_plan(
                 continue
 
             for season in non_empty_seasons:
-                if season.id not in selected_set and _episodes_fit_tail(season.episodes, tail_caps):
+                if (
+                    season.id not in selected_set
+                    and _episodes_fit_tail(season.episodes, tail_caps)
+                    and _respects_tail_franchise_cap(season.episodes, tail_discs, franchise.id)
+                ):
                     fitting_season_ids.append(season.id)
 
             if any(s.id in selected_set for s in franchise.seasons):
                 # Check unselected seasons of a partially selected franchise
                 for season in non_empty_seasons:
-                    if season.id not in selected_set and _episodes_fit_tail(season.episodes, tail_caps):
+                    if (
+                        season.id not in selected_set
+                        and _episodes_fit_tail(season.episodes, tail_caps)
+                        and _respects_tail_franchise_cap(season.episodes, tail_discs, franchise.id)
+                    ):
                         season_title = (
                             season.folder_name
                             if franchise.primary_title.lower() in season.folder_name.lower()
@@ -511,7 +545,11 @@ def compute_burn_plan(
                         )
             else:
                 all_eps = [ep for s in non_empty_seasons for ep in s.episodes]
-                if 0 < franchise.total_size_bytes <= last_disc_remaining and _episodes_fit_tail(all_eps, tail_caps):
+                if (
+                    0 < franchise.total_size_bytes <= last_disc_remaining
+                    and _episodes_fit_tail(all_eps, tail_caps)
+                    and _respects_tail_franchise_cap(all_eps, tail_discs, franchise.id)
+                ):
                     fitting_franchise_ids.append(franchise.id)
                     suggestions.append(
                         UnselectedSuggestion(
@@ -775,18 +813,25 @@ def recommend_content_for_discs(
     if not units:
         return []
 
-    def _greedy_candidates(ordered_units: list[_RecommendUnit], max_franchises_per_disc: int | None = None) -> list[list[_RecommendUnit]]:
-        combos: list[list[_RecommendUnit]] = []
-        max_total_franchises = (max_franchises_per_disc * len(discs)) if max_franchises_per_disc else None
+    base_disc_franchises = [set(d.distinct_franchises) for d in base_plan.discs]
+    base_total_fids = len({fid for s in base_disc_franchises for fid in s})
 
-        for start_idx in range(min(len(ordered_units), 10)):
+    def _greedy_candidates(
+        ordered_units: list[_RecommendUnit],
+        max_franchises_per_disc: int = MAX_RECOMMENDED_ANIME_PER_DISC,
+    ) -> list[list[_RecommendUnit]]:
+        combos: list[list[_RecommendUnit]] = []
+        eff_per_disc = min(MAX_RECOMMENDED_ANIME_PER_DISC, max(1, max_franchises_per_disc))
+        max_total_franchises = max(1, eff_per_disc * len(discs) - base_total_fids)
+
+        for start_idx in range(min(len(ordered_units), 24)):
             chosen: list[_RecommendUnit] = []
             used_fids: set[str] = set()
             used_bytes = 0
             for u in ordered_units[start_idx:] + ordered_units[:start_idx]:
                 if u.franchise.id in used_fids:
                     continue
-                if max_total_franchises is not None and (len(used_fids) + 1) > max_total_franchises:
+                if len(used_fids) + 1 > max_total_franchises:
                     continue
                 if used_bytes + u.size_bytes <= remaining_budget:
                     chosen.append(u)
@@ -807,34 +852,70 @@ def recommend_content_for_discs(
         key=lambda u: (0 if u.is_whole_franchise else 1, u.size_bytes),
     )
 
-    # Best-fit 2-item and 3-item exact combinations for crisp DVD/BD pairings
     raw_pools: list[tuple[Literal["max_fill", "top_up", "clean_cover", "compact_pack"], list[_RecommendUnit]]] = []
     default_strat: Literal["max_fill", "top_up", "clean_cover", "compact_pack"] = (
         "top_up" if selected_set else "max_fill"
     )
 
-    for grp in _greedy_candidates(by_size_desc):
+    for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=MAX_RECOMMENDED_ANIME_PER_DISC):
+        raw_pools.append((default_strat, grp))
+    for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=3):
         raw_pools.append((default_strat, grp))
     for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=2):
         raw_pools.append(("top_up" if selected_set else "clean_cover", grp))
-    for grp in _greedy_candidates(by_size_asc):
+    for grp in _greedy_candidates(by_size_asc, max_franchises_per_disc=MAX_RECOMMENDED_ANIME_PER_DISC):
         raw_pools.append(("top_up" if selected_set else "compact_pack", grp))
 
-    # Pairwise search on top 25 largest units for near-100% fills
-    top_units = by_size_desc[:25]
+    # Pairwise & bounded 3..4-title search over top largest units for tight <= 4/disc fills
+    max_stack_add = max(1, MAX_RECOMMENDED_ANIME_PER_DISC * len(discs) - base_total_fids)
+    top_units = by_size_desc[:40]
     pair_candidates: list[tuple[int, list[_RecommendUnit]]] = []
     for i, u1 in enumerate(top_units):
         if u1.size_bytes <= remaining_budget:
             pair_candidates.append((u1.size_bytes, [u1]))
-        for u2 in top_units[i + 1 :]:
-            if u1.franchise.id == u2.franchise.id:
-                continue
-            tot = u1.size_bytes + u2.size_bytes
-            if tot <= remaining_budget:
-                pair_candidates.append((tot, [u1, u2]))
+        if max_stack_add >= 2:
+            for u2 in top_units[i + 1 :]:
+                if u1.franchise.id == u2.franchise.id:
+                    continue
+                tot = u1.size_bytes + u2.size_bytes
+                if tot <= remaining_budget:
+                    pair_candidates.append((tot, [u1, u2]))
     pair_candidates.sort(key=lambda x: x[0], reverse=True)
-    for _, grp in pair_candidates[:8]:
+    for _, grp in pair_candidates[:10]:
         raw_pools.append(("top_up" if selected_set else "clean_cover", grp))
+
+    # Extend mid-sized pairs/seeds to crisp 3-unit and 4-unit packs (still capped <= 4/disc)
+    if max_stack_add >= 3:
+        seed_groups: list[list[_RecommendUnit]] = [grp for _, grp in pair_candidates[:12]]
+        # Also seed pairs around ~half and ~quarter of remaining budget so 3-4 shows of medium size fill 95%+
+        quarter_target = remaining_budget // 4
+        quarter_sorted = sorted(units, key=lambda u: abs(u.size_bytes - quarter_target))
+        for q_seed in quarter_sorted[:8]:
+            seed_groups.append([q_seed])
+        for seed in seed_groups:
+            cur = list(seed)
+            cur_fids = {u.franchise.id for u in cur}
+            cur_bytes = sum(u.size_bytes for u in cur)
+            while len(cur) < min(max_stack_add, MAX_RECOMMENDED_ANIME_PER_DISC * len(discs)):
+                rem = remaining_budget - cur_bytes
+                nxt = next(
+                    (
+                        u
+                        for u in by_size_desc
+                        if u.franchise.id not in cur_fids and u.size_bytes <= rem
+                    ),
+                    None,
+                )
+                if nxt is None:
+                    break
+                cur.append(nxt)
+                cur_fids.add(nxt.franchise.id)
+                cur_bytes += nxt.size_bytes
+            if len(cur) >= 3:
+                strat_name: Literal["max_fill", "top_up", "clean_cover", "compact_pack"] = (
+                    "top_up" if selected_set else "compact_pack"
+                )
+                raw_pools.append((strat_name, cur))
 
     verified: list[tuple[float, RecommendedCompilation]] = []
     seen_season_sets: set[frozenset[str]] = set()
@@ -854,6 +935,17 @@ def recommend_content_for_discs(
             settings=settings,
         )
         if trial_plan.overflow_bytes > 0:
+            continue
+
+        # Strictly reject any candidate that pushes any updated disc above 4 distinct anime franchises
+        exceeds_disc_cap = False
+        for d_idx, d in enumerate(trial_plan.discs):
+            prev_fids = base_disc_franchises[d_idx] if d_idx < len(base_disc_franchises) else set()
+            cur_fids = set(d.distinct_franchises)
+            if (cur_fids - prev_fids) and len(cur_fids) > MAX_RECOMMENDED_ANIME_PER_DISC:
+                exceeds_disc_cap = True
+                break
+        if exceeds_disc_cap:
             continue
 
         added_bytes = sum(u.size_bytes for u in chosen_units)
@@ -879,6 +971,8 @@ def recommend_content_for_discs(
         notes: list[str] = []
         if max_f_on_disc <= 2 and discs_used > 0:
             notes.append("Fits single or dual-split Epson covers cleanly")
+        elif max_f_on_disc <= MAX_RECOMMENDED_ANIME_PER_DISC and discs_used > 0:
+            notes.append("Up to 4 anime per disc (Multi Collage compatible)")
         if any(not u.is_whole_franchise for u in chosen_units):
             notes.append("Includes partial-franchise season selection")
 

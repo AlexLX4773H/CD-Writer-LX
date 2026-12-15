@@ -3,6 +3,7 @@ import type {
   ArtworkInfo,
   BulkFetchStatus,
   BurnPlan,
+  ClearCacheResponse,
   ColorPair,
   ComboSuggestion,
   CoverConfig,
@@ -241,6 +242,12 @@ export const api = {
   getSettings: () => apiJson<SettingsPublicResponse>("/api/settings"),
 
   getSettingsStats: () => apiJson<SettingsStatsResponse>("/api/settings/stats"),
+
+  clearArtworkCache: (includeCustomArt = false) =>
+    apiJson<ClearCacheResponse>("/api/settings/cache/clear", {
+      method: "POST",
+      body: JSON.stringify({ include_custom_art: includeCustomArt }),
+    }),
 
   updateSettings: (payload: SettingsUpdatePayload) =>
     apiJson<SettingsPublicResponse>("/api/settings", {

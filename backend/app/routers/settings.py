@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import os
+import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, Depends
@@ -54,6 +56,29 @@ class SettingsStatsResponse(BaseModel):
     external_ids_mapped_count: int = 0
     saved_cover_overrides_count: int = 0
     roots: list[RootStorageStat] = Field(default_factory=list)
+
+
+class ClearCacheRequest(BaseModel):
+    include_custom_art: bool = False
+
+
+class ClearCacheResponse(BaseModel):
+    removed_files: int
+    freed_bytes: int
+    stats: SettingsStatsResponse
+
+
+def _clear_config_subdir(config_root: Path, subdir_name: str) -> tuple[int, int]:
+    """Safely clear a cached subdirectory strictly inside `config_root`."""
+    base = config_root.resolve()
+    target = (base / subdir_name).resolve()
+    if target.parent != base:
+        raise ValueError(f"Unsafe cache directory target: {target}")
+    count, total_bytes = _walk_dir_stats(target)
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+    return (count, total_bytes)
 
 
 def _walk_dir_stats(root: Path) -> tuple[int, int]:
@@ -231,4 +256,32 @@ def get_settings_stats(container: AppContainer = Depends(get_container)) -> Sett
         external_ids_mapped_count=db_stats["external_ids_mapped_count"],
         saved_cover_overrides_count=db_stats["saved_cover_overrides_count"],
         roots=root_stats,
+    )
+
+
+@router.post("/cache/clear", response_model=ClearCacheResponse)
+async def clear_artwork_cache(
+    payload: ClearCacheRequest | None = None,
+    container: AppContainer = Depends(get_container),
+) -> ClearCacheResponse:
+    req = payload or ClearCacheRequest()
+
+    running_ids = [job.job_id for job in container.fetcher.list_jobs() if job.status == "running"]
+    for job_id in running_ids:
+        container.fetcher.cancel_job(job_id)
+    if running_ids:
+        await asyncio.sleep(0)
+
+    removed_files, freed_bytes = _clear_config_subdir(container.config_root, "artwork")
+    if req.include_custom_art:
+        custom_count, custom_bytes = _clear_config_subdir(container.config_root, "custom_art")
+        removed_files += custom_count
+        freed_bytes += custom_bytes
+
+    container.get_library(force_scan=True)
+    stats = get_settings_stats(container)
+    return ClearCacheResponse(
+        removed_files=removed_files,
+        freed_bytes=freed_bytes,
+        stats=stats,
     )

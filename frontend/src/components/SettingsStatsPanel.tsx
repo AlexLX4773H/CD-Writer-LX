@@ -8,16 +8,25 @@ import {
   Image as ImageIcon,
   Loader2,
   RefreshCw,
+  Trash2,
 } from "lucide-react";
 
 import { api } from "../api/client";
 import type { SettingsStatsResponse } from "../types";
 import { formatBytes } from "../utils/format";
 
-export function SettingsStatsPanel() {
+interface SettingsStatsPanelProps {
+  onCacheCleared?: () => void;
+}
+
+export function SettingsStatsPanel({ onCacheCleared }: SettingsStatsPanelProps) {
   const [stats, setStats] = useState<SettingsStatsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [includeCustomArt, setIncludeCustomArt] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearNotice, setClearNotice] = useState<string | null>(null);
 
   const loadStats = useCallback(async () => {
     setLoading(true);
@@ -35,6 +44,26 @@ export function SettingsStatsPanel() {
   useEffect(() => {
     void loadStats();
   }, [loadStats]);
+
+  const handleConfirmClearCache = async () => {
+    setClearing(true);
+    setError(null);
+    setClearNotice(null);
+    try {
+      const res = await api.clearArtworkCache(includeCustomArt);
+      setStats(res.stats);
+      setConfirmClear(false);
+      setIncludeCustomArt(false);
+      setClearNotice(
+        `Cleared ${res.removed_files} cached file${res.removed_files === 1 ? "" : "s"} (${formatBytes(res.freed_bytes)} freed).`
+      );
+      onCacheCleared?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to clear artwork cache");
+    } finally {
+      setClearing(false);
+    }
+  };
 
   if (loading && !stats) {
     return (
@@ -75,26 +104,122 @@ export function SettingsStatsPanel() {
     stats.total_franchises > 0
       ? Math.round((stats.franchises_full_art / stats.total_franchises) * 100)
       : 0;
+  const hasCacheToClear = stats.artwork_cache_total_bytes > 0 || stats.custom_art_files_count > 0;
 
   return (
     <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs tabular-nums">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="font-bold text-[var(--ink-primary)]">Artwork Cache & Storage Overview</div>
           <div className="text-[11px] text-[var(--ink-muted)]">
             Live disk usage inside `/config` and `/exports`, artwork coverage, and mounted library access.
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadStats()}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setClearNotice(null);
+              setConfirmClear((v) => !v);
+            }}
+            disabled={!hasCacheToClear || clearing}
+            className="inline-flex items-center gap-1.5 rounded-md border border-red-500/80 bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-500 disabled:opacity-40"
+            title="Remove cached artwork files under /config/artwork (never deletes cd/ files in anime folders)"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Clear Cache
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadStats()}
+            disabled={loading || clearing}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {confirmClear && (
+        <div
+          className="rounded-md border p-3 space-y-2.5"
+          style={{
+            backgroundColor: "var(--err-bg)",
+            borderColor: "var(--err-border)",
+          }}
+        >
+          <div className="font-bold" style={{ color: "var(--err-ink)" }}>
+            Clear Cached Artwork?
+          </div>
+          <div className="text-[11px] text-[var(--ink-secondary)]">
+            Removes all fetched posters, logos, and `meta.json` under <code>/config/artwork</code> (
+            {stats.cached_posters_count} posters, {stats.cached_logos_count} logos ·{" "}
+            {formatBytes(stats.artwork_cache_total_bytes)}). Local <code>cd/</code> folders inside your anime library,
+            custom IDs, and Fribb mapping cache are never deleted.
+          </div>
+          {stats.custom_art_files_count > 0 && (
+            <label className="flex items-center gap-2 text-[11px] text-[var(--ink-primary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeCustomArt}
+                onChange={(e) => setIncludeCustomArt(e.target.checked)}
+              />
+              Also remove {stats.custom_art_files_count} custom uploaded artwork file(s) (
+              {formatBytes(stats.custom_art_bytes)})
+            </label>
+          )}
+          <div className="flex items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => void handleConfirmClearCache()}
+              disabled={clearing}
+              className="inline-flex items-center gap-1.5 rounded border border-red-500 bg-red-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-red-500 disabled:opacity-50"
+            >
+              {clearing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+              Confirm Clear Cache
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmClear(false);
+                setIncludeCustomArt(false);
+              }}
+              disabled={clearing}
+              className="rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {clearNotice && (
+        <div
+          className="flex items-center gap-2 rounded-md border px-3 py-2 text-[11px] font-semibold"
+          style={{
+            backgroundColor: "var(--ok-bg)",
+            borderColor: "var(--ok-border)",
+            color: "var(--ok-ink)",
+          }}
+        >
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          {clearNotice}
+        </div>
+      )}
+
+      {error && (
+        <div
+          className="rounded border px-3 py-2 text-[11px]"
+          style={{
+            backgroundColor: "var(--err-bg)",
+            borderColor: "var(--err-border)",
+            color: "var(--err-ink)",
+          }}
+        >
+          {error}
+        </div>
+      )}
 
       {/* Top KPI Cards */}
       <div className="grid grid-cols-2 gap-2.5">

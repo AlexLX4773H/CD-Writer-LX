@@ -401,3 +401,37 @@ def test_artwork_job_cancel_and_settings_stats(tmp_path: Path):
     assert len(stats["roots"]) == 1
     assert stats["roots"][0]["exists"] is True
     assert stats["roots"][0]["writable"] is True
+
+    # Clear cached artwork (/config/artwork only first) and confirm local cd/ and custom_art stay untouched
+    r_clr = client.post("/api/settings/cache/clear", json={"include_custom_art": False})
+    assert r_clr.status_code == 200
+    clr = r_clr.json()
+    assert clr["removed_files"] == 3
+    assert clr["freed_bytes"] > 0
+    assert clr["stats"]["cached_posters_count"] == 0
+    assert clr["stats"]["cached_logos_count"] == 0
+    assert clr["stats"]["artwork_cache_total_bytes"] == 0
+    assert clr["stats"]["custom_art_files_count"] == 1
+    assert clr["stats"]["fribb_cache_present"] is True
+
+    # Local cd/ inside anime_root was never deleted and Show Alpha keeps full local art while Show Beta has none
+    assert (s1 / "cd" / "poster.jpg").is_file()
+    assert (s1 / "cd" / "logo.png").is_file()
+    snap_after_clear = sorted(str(p.relative_to(anime_root)) for p in anime_root.rglob("*"))
+    assert snap_before == snap_after_clear
+
+    lib_after = client.get("/api/library").json()
+    alpha_after = next(f for f in lib_after["franchises"] if "Alpha" in f["primary_title"])
+    beta_after = next(f for f in lib_after["franchises"] if "Beta" in f["primary_title"])
+    assert alpha_after["has_poster"] is True and alpha_after["has_logo"] is True
+    # Beta retains custom_art poster until include_custom_art=True, while cached logo is gone
+    assert beta_after["has_poster"] is True and beta_after["has_logo"] is False
+
+    # Optional include_custom_art clears custom_art too
+    r_clr2 = client.post("/api/settings/cache/clear", json={"include_custom_art": True})
+    assert r_clr2.status_code == 200
+    assert r_clr2.json()["removed_files"] == 1
+    assert r_clr2.json()["stats"]["custom_art_files_count"] == 0
+    lib_after2 = client.get("/api/library").json()
+    beta_after2 = next(f for f in lib_after2["franchises"] if "Beta" in f["primary_title"])
+    assert beta_after2["has_poster"] is False and beta_after2["has_logo"] is False

@@ -256,3 +256,104 @@ def test_uncensored_trailing_capital_u_detection(tmp_path: Path):
     assert len(iya.seasons) == 2
     assert all(s.is_uncensored for s in iya.seasons)
     assert safe.is_uncensored is False
+
+
+def test_letter_seasons_and_unparenthesized_movie_grouping(tmp_path: Path):
+    root = tmp_path / "anime"
+    cfg = tmp_path / "config"
+
+    # 1. Himouto! Umaru-chan: R Season 2, S Specials, and OVA (plus standalone R/T folder test on another show)
+    for folder in [
+        "Himouto! Umaru-chan",
+        "Himouto! Umaru-chan OVA",
+        "Himouto! Umaru-chan R Season 2",
+        "Himouto! Umaru-chan S Specials",
+        "Working",
+        "Working R",
+        "Working T",
+    ]:
+        d = root / folder
+        d.mkdir(parents=True)
+        (d / f"{folder} - 01.mkv").write_bytes(b"u" * 1000)
+        (d / f"{folder} - 02.mkv").write_bytes(b"u" * 1000)
+
+    # 2. Overlord + Overlord The Sacred Kingdom (single movie file) vs independent Overlord Pure Pure Pleiades (+ Fugitive Clementine)
+    for folder, count in [
+        ("Overlord", 2),
+        ("Overlord Season 2", 2),
+        ("Overlord The Sacred Kingdom", 1),
+        ("Overlord Pure Pure Pleiades", 2),
+        ("Overlord Pure Pure Pleiades Season 2", 2),
+        ("Overlord Pure Pure Pleiades Fugitive Clementine", 3),
+    ]:
+        d = root / folder
+        d.mkdir(parents=True)
+        for i in range(1, count + 1):
+            fname = f"{folder} (2024).mkv" if count == 1 else f"{folder} - {i:02d}.mkv"
+            (d / fname).write_bytes(b"o" * 1000)
+
+    # 3. Fullmetal Alchemist (+ movies/OVA) stays separate from Fullmetal Alchemist Brotherhood (+ OVA/4-koma)
+    for folder, count in [
+        ("Fullmetal Alchemist", 2),
+        ("Fullmetal Alchemist The Conqueror of Shamballa", 1),
+        ("Fullmetal Alchemist Premium OVA Collection", 2),
+        ("Fullmetal Alchemist Brotherhood", 2),
+        ("Fullmetal Alchemist Brotherhood OVA", 2),
+        ("Fullmetal Alchemist Brotherhood 4-koma Theater", 2),
+    ]:
+        d = root / folder
+        d.mkdir(parents=True)
+        for i in range(1, count + 1):
+            fname = f"{folder}.mkv" if count == 1 else f"{folder} - {i:02d}.mkv"
+            (d / fname).write_bytes(b"f" * 1000)
+
+    # 4. Medaka Box + Medaka Box Abnormal Season 2
+    for folder in ["Medaka Box", "Medaka Box Abnormal Season 2"]:
+        d = root / folder
+        d.mkdir(parents=True)
+        (d / f"{folder} - 01.mkv").write_bytes(b"m" * 1000)
+
+    lib = scan_library(root, cfg)
+    titles = {f.primary_title for f in lib.franchises}
+    assert titles == {
+        "Fullmetal Alchemist",
+        "Fullmetal Alchemist Brotherhood",
+        "Himouto! Umaru-chan",
+        "Medaka Box",
+        "Overlord",
+        "Overlord Pure Pure Pleiades",
+        "Working",
+    }
+
+    umaru = next(f for f in lib.franchises if f.primary_title == "Himouto! Umaru-chan")
+    assert len(umaru.seasons) == 4
+    r_season = next(s for s in umaru.seasons if s.folder_name == "Himouto! Umaru-chan R Season 2")
+    s_spec = next(s for s in umaru.seasons if s.folder_name == "Himouto! Umaru-chan S Specials")
+    assert (r_season.kind, r_season.season_number, r_season.special_subtitle) == ("season", 2, "R")
+    assert (s_spec.kind, s_spec.special_subtitle) == ("special", "S")
+
+    working = next(f for f in lib.franchises if f.primary_title == "Working")
+    assert len(working.seasons) == 3
+    assert [s.season_number for s in working.seasons] == [1, 2, 3]
+
+    overlord = next(f for f in lib.franchises if f.primary_title == "Overlord")
+    assert len(overlord.seasons) == 3
+    sacred = next(s for s in overlord.seasons if "Sacred Kingdom" in s.folder_name)
+    assert sacred.kind == "movie"
+    assert sacred.special_subtitle == "The Sacred Kingdom"
+
+    pleiades = next(f for f in lib.franchises if f.primary_title == "Overlord Pure Pure Pleiades")
+    assert len(pleiades.seasons) == 3
+    assert any(s.special_subtitle == "Fugitive Clementine" for s in pleiades.seasons)
+
+    fma = next(f for f in lib.franchises if f.primary_title == "Fullmetal Alchemist")
+    fmab = next(f for f in lib.franchises if f.primary_title == "Fullmetal Alchemist Brotherhood")
+    assert len(fma.seasons) == 3
+    assert len(fmab.seasons) == 3
+    assert any(s.kind == "movie" and s.special_subtitle == "The Conqueror of Shamballa" for s in fma.seasons)
+    assert any(s.kind == "ova" for s in fma.seasons)
+
+    medaka = next(f for f in lib.franchises if f.primary_title == "Medaka Box")
+    assert len(medaka.seasons) == 2
+    assert medaka.seasons[1].season_number == 2
+    assert medaka.seasons[1].special_subtitle == "Abnormal"

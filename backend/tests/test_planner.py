@@ -206,3 +206,39 @@ def test_adding_empty_trailing_disc_refreshes_fitting_suggestions():
     assert plan_2.last_disc_remaining_bytes == 1_420_000_000 + 4_620_000_000
     assert "big" in plan_2.fitting_franchise_ids
     assert any(s.target_id == "big" for s in plan_2.unselected_fitting_suggestions)
+
+
+def test_recommend_caps_at_4_anime_per_disc_and_guards_fitting():
+    settings = AppSettings()
+    # 10 small franchises (~1.5 GB each) + 4 medium (~5.5 GB each) evaluated on 1 BD (24.2 GB) and 2 BD
+    franchises = [
+        _make_franchise(f"small_{i}", f"Small Anime {i}", [(1, 3, 500_000_000)])
+        for i in range(1, 11)
+    ] + [
+        _make_franchise(f"med_{i}", f"Medium Anime {i}", [(1, 11, 500_000_000)])
+        for i in range(1, 5)
+    ]
+    lib = _build_lib(franchises)
+
+    recs_1bd = recommend_content_for_discs(lib, ["BD"], settings)
+    assert len(recs_1bd) >= 1
+    for rec in recs_1bd:
+        assert len(rec.franchise_names) <= 4
+        plan = compute_burn_plan(lib, rec.selected_season_ids, ["BD"], settings)
+        assert plan.overflow_bytes == 0
+        assert all(len(d.distinct_franchises) <= 4 for d in plan.discs)
+
+    recs_2bd = recommend_content_for_discs(lib, ["BD", "BD"], settings)
+    assert len(recs_2bd) >= 1
+    for rec in recs_2bd:
+        plan = compute_burn_plan(lib, rec.selected_season_ids, ["BD", "BD"], settings)
+        assert plan.overflow_bytes == 0
+        assert all(len(d.distinct_franchises) <= 4 for d in plan.discs)
+
+    # When Disc 1 already holds 4 small anime, fitting suggestions & top-ups must NOT place a 5th anime onto Disc 1
+    sel4 = [f"small_{i}_s1" for i in range(1, 5)]
+    plan_full4 = compute_burn_plan(lib, sel4, ["BD"], settings)
+    assert len(plan_full4.discs[0].distinct_franchises) == 4
+    assert plan_full4.unselected_fitting_suggestions == []
+    assert plan_full4.fitting_franchise_ids == []
+    assert recommend_content_for_discs(lib, ["BD"], settings, already_selected_season_ids=sel4) == []
