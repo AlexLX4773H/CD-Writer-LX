@@ -1,6 +1,8 @@
 import asyncio
 import io
 import json
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -447,5 +449,59 @@ def test_artwork_fetcher_cancel_bulk_and_select_jobs(tmp_path: Path):
             assert job.current_franchise_id is None
             assert job.completed < len(franchises)
             assert len(requested_titles) < len(franchises)
+
+    asyncio.run(run())
+
+
+def test_candidates_lookup_runs_during_blocked_library_refresh(tmp_path: Path):
+    """A picker lookup must finish while a bulk job's library refresh is still blocked."""
+    cfg = tmp_path / "config"
+    anime_root = tmp_path / "anime"
+    anime_root.mkdir()
+    store = AppStore(cfg / "app.db")
+    fr = _make_franchise(fid="fr_lookup", title="Lookup Show", season_dir=str(anime_root / "Lookup Show"))
+    lib = LibraryIndex(
+        scanned_at="2026-01-01T00:00:00Z",
+        container_root=str(anime_root),
+        franchises=[fr],
+    )
+    refresh_blocking = threading.Event()
+
+    def refresh() -> None:
+        refresh_blocking.set()
+        time.sleep(0.4)
+        refresh_blocking.clear()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "graphql.anilist.co" in str(request.url):
+            return httpx.Response(200, json={"data": {"Page": {"media": []}}})
+        return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
+            job_id = fetcher.start_bulk_fetch(lib, AppSettings(), on_library_refresh=refresh)
+
+            async def lookup_while_refresh_blocks() -> bool:
+                for _ in range(100):
+                    if refresh_blocking.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    raise AssertionError("library refresh never started")
+                during_refresh = refresh_blocking.is_set()
+                result = await fetcher.get_candidates(fr, AppSettings())
+                assert result.franchise_id == fr.id
+                return during_refresh
+
+            during = await asyncio.wait_for(lookup_while_refresh_blocks(), timeout=3)
+            assert during is True
+
+            job = fetcher.bulk_jobs[job_id]
+            for _ in range(40):
+                if job.status != "running":
+                    break
+                await asyncio.sleep(0.05)
+            assert job.status == "completed"
 
     asyncio.run(run())

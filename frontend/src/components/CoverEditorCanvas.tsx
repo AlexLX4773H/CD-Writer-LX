@@ -385,6 +385,20 @@ export function CoverEditorCanvas({
     };
   }, [cover, franchiseMap, artCacheBust, selectedLayerId]);
 
+  useEffect(() => {
+    setCdPngNotice(null);
+  }, [plan?.plan_id, currentDisc?.disc_index]);
+
+  useEffect(() => {
+    if (!cover || !selectedLayerId) return;
+    const p = cover.photos.find((item) => item.slot_id === selectedLayerId);
+    if (p) {
+      setRatioLock(p.scale_y == null || Math.abs(p.scale_y - p.scale) < 1e-4);
+    } else {
+      setRatioLock(true);
+    }
+  }, [cover, selectedLayerId, currentDisc?.disc_index]);
+
   if (!plan || activeDiscs.length === 0 || !currentDisc || !cover) {
     return (
       <div className="rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-panel)] p-10 text-center text-sm text-[var(--ink-secondary)]">
@@ -624,20 +638,6 @@ export function CoverEditorCanvas({
       outer_diameter_mm: preset.outer_mm,
     });
   };
-
-  useEffect(() => {
-    setCdPngNotice(null);
-  }, [plan?.plan_id, currentDisc?.disc_index]);
-
-  useEffect(() => {
-    if (!cover || !selectedLayerId) return;
-    const p = cover.photos.find((item) => item.slot_id === selectedLayerId);
-    if (p) {
-      setRatioLock(p.scale_y == null || Math.abs(p.scale_y - p.scale) < 1e-4);
-    } else {
-      setRatioLock(true);
-    }
-  }, [selectedLayerId, currentDisc?.disc_index]);
 
   const handleDownloadPrintPng = async () => {
     setDownloadingPng(true);

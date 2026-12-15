@@ -315,11 +315,14 @@ class AppStore:
     def get_library_cache(self) -> LibraryIndex | None:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT payload_json FROM library_cache WHERE id = 1").fetchone()
-            if not row:
-                return None
-            return LibraryIndex.model_validate_json(row["payload_json"])
+            payload = row["payload_json"] if row else None
+        if payload is None:
+            return None
+        return LibraryIndex.model_validate_json(payload)
 
     def save_library_cache(self, library: LibraryIndex) -> None:
+        payload = library.model_dump_json()
+        scanned_at = library.scanned_at
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -329,7 +332,7 @@ class AppStore:
                     payload_json = excluded.payload_json,
                     scanned_at = excluded.scanned_at
                 """,
-                (library.model_dump_json(), library.scanned_at),
+                (payload, scanned_at),
             )
 
     def get_external_ids(self, franchise_id: str) -> ExternalIds | None:

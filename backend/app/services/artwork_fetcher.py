@@ -96,6 +96,41 @@ def _slugify(val: str) -> str:
     return slug[:60] or "anime"
 
 
+def _load_json_file(path: Path) -> object:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _store_json_file(path: Path, data: object) -> None:
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _index_fribb_items(raw_items: list) -> tuple[dict[int, dict], dict[int, dict]]:
+    by_ani: dict[int, dict] = {}
+    by_mal: dict[int, dict] = {}
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        ani = item.get("anilist_id")
+        mal = item.get("mal_id")
+        if isinstance(ani, int):
+            by_ani[ani] = item
+        if isinstance(mal, int):
+            by_mal[mal] = item
+    return (by_ani, by_mal)
+
+
+def _encode_jpeg(raw: bytes, out_path: Path) -> None:
+    with Image.open(io.BytesIO(raw)) as img:
+        rgb = img.convert("RGB")
+        rgb.save(out_path, format="JPEG", quality=92)
+
+
+def _encode_png(raw: bytes, out_path: Path) -> None:
+    with Image.open(io.BytesIO(raw)) as img:
+        rgba = img.convert("RGBA")
+        rgba.save(out_path, format="PNG")
+
+
 class ArtworkFetcher:
     def __init__(
         self,
@@ -118,6 +153,20 @@ class ArtworkFetcher:
 
     def list_jobs(self) -> list[BulkFetchStatus]:
         return list(self.bulk_jobs.values())
+
+    async def _refresh_library(self, on_library_refresh: Callable[[], object] | None) -> None:
+        """Run a library rescan off the event loop so candidate lookups stay responsive."""
+        if on_library_refresh is None:
+            return
+        await asyncio.to_thread(on_library_refresh)
+
+    async def _refresh_library_after_cancel(self, on_library_refresh: Callable[[], object] | None) -> None:
+        """Finish a rescan after cancellation without the next await being cancelled immediately."""
+        current = asyncio.current_task()
+        if current is not None:
+            while current.cancelling():
+                current.uncancel()
+        await self._refresh_library(on_library_refresh)
 
     def cancel_job(self, job_id: str) -> BulkFetchStatus | None:
         job = self.bulk_jobs.get(job_id)
@@ -172,7 +221,10 @@ class ArtworkFetcher:
             stale = age_days > 7.0
             if not stale:
                 try:
-                    raw_items = json.loads(cache_file.read_text(encoding="utf-8"))
+                    loaded = await asyncio.to_thread(_load_json_file, cache_file)
+                    raw_items = loaded if isinstance(loaded, list) else []
+                    if not raw_items:
+                        stale = True
                 except Exception:
                     raw_items = []
                     stale = True
@@ -181,29 +233,19 @@ class ArtworkFetcher:
             try:
                 resp = await self._request_with_retry(client, "GET", FRIBB_MAP_URL)
                 if resp.status_code == 200:
-                    data = resp.json()
+                    data = await asyncio.to_thread(json.loads, resp.content)
                     if isinstance(data, list):
                         raw_items = data
-                        cache_file.write_text(json.dumps(data), encoding="utf-8")
+                        await asyncio.to_thread(_store_json_file, cache_file, data)
             except Exception:
                 if cache_file.is_file() and not raw_items:
                     try:
-                        raw_items = json.loads(cache_file.read_text(encoding="utf-8"))
+                        loaded = await asyncio.to_thread(_load_json_file, cache_file)
+                        raw_items = loaded if isinstance(loaded, list) else []
                     except Exception:
                         raw_items = []
 
-        by_ani: dict[int, dict] = {}
-        by_mal: dict[int, dict] = {}
-        for item in raw_items:
-            if not isinstance(item, dict):
-                continue
-            ani = item.get("anilist_id")
-            mal = item.get("mal_id")
-            if isinstance(ani, int):
-                by_ani[ani] = item
-            if isinstance(mal, int):
-                by_mal[mal] = item
-
+        by_ani, by_mal = await asyncio.to_thread(_index_fribb_items, raw_items)
         self._fribb_by_anilist = by_ani
         self._fribb_by_mal = by_mal
         return (by_ani, by_mal)
@@ -718,9 +760,7 @@ class ArtworkFetcher:
                 raw_bg = await _fetch_bytes(client, p_url)
                 out_name = "poster.jpg" if idx == 0 else f"poster_{idx + 1}.jpg"
                 out_path = art_dir / out_name
-                with Image.open(io.BytesIO(raw_bg)) as img:
-                    rgb = img.convert("RGB")
-                    rgb.save(out_path, format="JPEG", quality=92)
+                await asyncio.to_thread(_encode_jpeg, raw_bg, out_path)
                 if settings.save_fetched_art_to_cd_folder and target_season:
                     cd_name = f"{slug}.jpg" if idx == 0 else f"{slug}_{idx + 1}.jpg"
                     self._try_additive_cd_write(
@@ -739,9 +779,7 @@ class ArtworkFetcher:
                 raw_logo = await _fetch_bytes(client, l_url)
                 out_name = "logo.png" if idx == 0 else f"logo_{idx + 1}.png"
                 out_path = art_dir / out_name
-                with Image.open(io.BytesIO(raw_logo)) as img:
-                    rgba = img.convert("RGBA")
-                    rgba.save(out_path, format="PNG")
+                await asyncio.to_thread(_encode_png, raw_logo, out_path)
                 if settings.save_fetched_art_to_cd_folder and target_season:
                     cd_name = f"{slug}.png" if idx == 0 else f"{slug}_{idx + 1}.png"
                     self._try_additive_cd_write(
@@ -890,8 +928,7 @@ class ArtworkFetcher:
                 raise asyncio.CancelledError
             job.warnings.extend(warnings)
             job.stage = "Updating library..."
-            if on_library_refresh is not None:
-                on_library_refresh()
+            await self._refresh_library(on_library_refresh)
             job.completed = job.total
             job.succeeded = 1
             job.stage = "Done"
@@ -899,8 +936,8 @@ class ArtworkFetcher:
         except asyncio.CancelledError:
             job.status = "cancelled"
             job.stage = f"Cancelled ({job.completed}/{job.total})"
-            if on_library_refresh is not None and job.completed > 0:
-                on_library_refresh()
+            if job.completed > 0:
+                await self._refresh_library_after_cancel(on_library_refresh)
         except Exception as exc:
             job.failed = 1
             job.errors.append(f"{job.current_anime or franchise.primary_title}: {exc}")
@@ -994,7 +1031,7 @@ class ArtworkFetcher:
                     job.errors.append(f"{job.current_anime}: {exc}")
                     job.completed += 1
                 if on_library_refresh is not None and (idx % 5 == 0 or idx == len(targets)):
-                    on_library_refresh()
+                    await self._refresh_library(on_library_refresh)
                 await asyncio.sleep(0.35)
             if job_id in self._cancelled_jobs:
                 raise asyncio.CancelledError
@@ -1011,8 +1048,8 @@ class ArtworkFetcher:
             job.active_franchise_ids = []
             job.status = "cancelled"
             job.stage = f"Cancelled ({job.completed}/{job.total})"
-            if on_library_refresh is not None and job.succeeded > 0:
-                on_library_refresh()
+            if job.succeeded > 0:
+                await self._refresh_library_after_cancel(on_library_refresh)
         except Exception as exc:
             job.current_anime = None
             job.current_franchise_id = None
