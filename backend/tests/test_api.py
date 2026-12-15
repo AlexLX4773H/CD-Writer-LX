@@ -296,3 +296,13 @@ def test_bd_asset_and_per_disc_reset_and_uncensored_cover(tmp_path: Path):
     r_del = client.delete(f"/api/covers/{plan['plan_id']}/1")
     assert r_del.status_code == 200
     assert r_del.json()["reset"] is True
+
+    # Background artwork select-job endpoint returns BulkFetchStatus immediately
+    r_sel = client.post(
+        f"/api/artwork/select-job/{fr['id']}",
+        json={"poster_url": "https://127.0.0.1:9/p.jpg", "provider": "tmdb"},
+    )
+    assert r_sel.status_code == 200
+    sel_job = r_sel.json()
+    assert sel_job["job_kind"] == "select"
+    assert sel_job["job_id"].startswith("artjob_")

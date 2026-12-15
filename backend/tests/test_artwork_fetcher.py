@@ -157,7 +157,7 @@ def test_artwork_fetcher_fanart_tmdb_waterfall_and_additive_cd_write(tmp_path: P
                     "logos": [{"file_path": "/tmdb_logo.png", "iso_639_1": "en", "width": 1600, "height": 600, "vote_average": 9.0}],
                 },
             )
-        if url == "https://img.example/fanart_poster.jpg":
+        if url in ("https://img.example/fanart_poster.jpg", "https://image.tmdb.org/t/p/original/tmdb_textless.jpg"):
             return httpx.Response(200, content=jpg_data)
         if url == "https://img.example/fanart_en.png":
             return httpx.Response(200, content=png_data)
@@ -174,8 +174,9 @@ def test_artwork_fetcher_fanart_tmdb_waterfall_and_additive_cd_write(tmp_path: P
             fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
             fr = _make_franchise(season_dir=str(season_dir))
             cands = await fetcher.get_candidates(fr, settings)
-            # Fanart.tv ranked first, then TMDB, then AniList
-            assert [p.provider for p in cands.posters] == ["fanart", "tmdb", "anilist"]
+            # Clean title-free/textless poster (TMDB iso_639_1=None) beats titled Fanart poster
+            assert cands.posters[0].is_textless is True
+            assert [p.provider for p in cands.posters] == ["tmdb", "fanart", "anilist"]
             # English logo ranks ahead of Japanese logo
             assert cands.logos[0].language == "en"
             assert cands.logos[0].url == "https://img.example/fanart_en.png"
@@ -185,12 +186,12 @@ def test_artwork_fetcher_fanart_tmdb_waterfall_and_additive_cd_write(tmp_path: P
                 settings,
                 poster_url=cands.posters[0].url,
                 logo_url=cands.logos[0].url,
-                provider="fanart",
+                provider=cands.posters[0].provider,
             )
             assert not warnings
             assert (cfg / "artwork" / fr.id / "poster.jpg").is_file()
             assert (cfg / "artwork" / fr.id / "logo.png").is_file()
-            assert art_info.source == "fetched_fanart"
+            assert art_info.source == "fetched_tmdb"
 
             # HARD CONDITION CHECK: existing episode and existing cd/dandadan.jpg are untouched!
             assert existing_ep.read_bytes() == b"video-data"
@@ -278,5 +279,105 @@ def test_artwork_fetcher_per_season_and_multiple_variants(tmp_path: Path):
             assert info.scope == "season"
             assert (s2_dir / "cd" / "dandadan-s2.jpg").is_file()
             assert (s2_dir / "cd" / "dandadan-s2_2.jpg").is_file()
+
+    asyncio.run(run())
+
+
+def test_cross_provider_english_logo_priority_and_background_select_job(tmp_path: Path):
+    cfg = tmp_path / "config"
+    anime_root = tmp_path / "anime"
+    s1_dir = anime_root / "TestAnime"
+    s1_dir.mkdir(parents=True)
+    store = AppStore(cfg / "app.db")
+    (cfg / "cache").mkdir(parents=True)
+    (cfg / "cache" / "anime-list-full.json").write_text(
+        json.dumps([{"anilist_id": 1001, "mal_id": 2001, "thetvdb_id": 3001, "themoviedb_id": 4001}]),
+        encoding="utf-8",
+    )
+
+    jpg_data = _jpg_bytes()
+    png_data = _png_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "graphql.anilist.co" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "media": [
+                                {
+                                    "id": 1001,
+                                    "idMal": 2001,
+                                    "format": "TV",
+                                    "title": {"english": "TestAnime", "romaji": "TestAnime"},
+                                    "synonyms": [],
+                                    "coverImage": {"extraLarge": "https://img.example/ani.jpg"},
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if "webservice.fanart.tv/v3/tv/3001" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "tvposter": [
+                        {"id": "10", "url": "https://img.example/fanart_titled.jpg", "lang": "en", "likes": "9"},
+                        {"id": "11", "url": "https://img.example/fanart_clean.jpg", "lang": "00", "likes": "1"},
+                    ],
+                    "hdtvlogo": [{"id": "12", "url": "https://img.example/fanart_ja.png", "lang": "ja", "likes": "9"}],
+                },
+            )
+        if "api.themoviedb.org/3/tv/4001/images" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "posters": [],
+                    "logos": [{"file_path": "/tmdb_en.png", "iso_639_1": "en", "width": 800, "height": 310, "vote_average": 5.0}],
+                },
+            )
+        if url == "https://img.example/fanart_clean.jpg":
+            return httpx.Response(200, content=jpg_data)
+        if url == "https://image.tmdb.org/t/p/original/tmdb_en.png":
+            return httpx.Response(200, content=png_data)
+        return httpx.Response(404)
+
+    settings = AppSettings(fanart_tv_api_key="f-key", tmdb_api_key="t-key")
+    fr = _make_franchise(fid="fr_testanime", title="TestAnime", season_dir=str(s1_dir))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
+            cands = await fetcher.get_candidates(fr, settings)
+            # Textless lang="00" beats higher-liked lang="en" poster; TMDB English logo beats Fanart Japanese logo
+            assert cands.posters[0].url == "https://img.example/fanart_clean.jpg"
+            assert cands.logos[0].language == "en"
+            assert cands.logos[0].provider == "tmdb"
+
+            refreshed_calls = []
+            job = fetcher.start_select_job(
+                franchise=fr,
+                settings=settings,
+                poster_url=cands.posters[0].url,
+                logo_url=cands.logos[0].url,
+                provider="tmdb",
+                on_library_refresh=lambda: refreshed_calls.append(True),
+            )
+            assert job.job_kind == "select"
+            assert job.current_franchise_id == fr.id
+            assert job.active_franchise_ids == [fr.id]
+            for _ in range(40):
+                await asyncio.sleep(0.02)
+                if job.status != "running":
+                    break
+            assert job.status == "completed"
+            assert job.completed == 2 and job.total == 2
+            assert job.active_franchise_ids == []
+            assert refreshed_calls == [True]
+            assert (cfg / "artwork" / fr.id / "poster.jpg").is_file()
+            assert (cfg / "artwork" / fr.id / "logo.png").is_file()
 
     asyncio.run(run())

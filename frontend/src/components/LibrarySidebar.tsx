@@ -9,6 +9,7 @@ import {
   ChevronRight,
   FolderTree,
   Image as ImageIcon,
+  Loader2,
   Search,
   Square,
 } from "lucide-react";
@@ -22,6 +23,7 @@ interface LibrarySidebarProps {
   lastDiscRemainingBytes: number;
   fittingFranchiseIds?: string[];
   fittingSeasonIds?: string[];
+  fetchingFranchiseIds?: Set<string>;
   artCacheBust: number;
   onToggleSeason: (seasonId: string) => void;
   onToggleFranchise: (franchise: AnimeFranchise) => void;
@@ -60,6 +62,7 @@ export function LibrarySidebar({
   lastDiscRemainingBytes,
   fittingFranchiseIds,
   fittingSeasonIds,
+  fetchingFranchiseIds,
   artCacheBust,
   onToggleSeason,
   onToggleFranchise,
@@ -307,6 +310,7 @@ export function LibrarySidebar({
                 ? fittingFrSet.has(fr.id)
                 : fr.total_size_bytes > 0 && fr.total_size_bytes <= lastDiscRemainingBytes);
             const hasFullArt = fr.has_poster && fr.has_logo;
+            const isFetching = fetchingFranchiseIds?.has(fr.id) ?? false;
 
             return (
               <div key={fr.id} className="bg-[var(--bg-card)]">
@@ -328,7 +332,7 @@ export function LibrarySidebar({
                   </button>
 
                   {/* Poster thumbnail */}
-                  <div className="h-12 w-9 shrink-0 overflow-hidden rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex items-center justify-center">
+                  <div className="relative h-12 w-9 shrink-0 overflow-hidden rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex items-center justify-center">
                     {fr.has_poster ? (
                       <img
                         src={artImageUrl(fr.id, "bg", true, artCacheBust)}
@@ -338,6 +342,14 @@ export function LibrarySidebar({
                       />
                     ) : (
                       <ImageIcon className="h-4 w-4 text-[var(--ink-muted)]" />
+                    )}
+                    {isFetching && (
+                      <div
+                        className="absolute inset-0 flex items-center justify-center bg-black/55"
+                        title="Downloading artwork in background..."
+                      >
+                        <Loader2 className="h-4 w-4 animate-spin text-sky-300" />
+                      </div>
                     )}
                   </div>
 
@@ -390,9 +402,15 @@ export function LibrarySidebar({
                         <button
                           type="button"
                           onClick={() => onOpenArtPicker(fr)}
-                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold border"
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold border"
                           style={
-                            hasFullArt
+                            isFetching
+                              ? {
+                                  backgroundColor: "var(--bd-tint)",
+                                  borderColor: "var(--bd-border)",
+                                  color: "var(--bd-ink)",
+                                }
+                              : hasFullArt
                               ? {
                                   backgroundColor: "var(--ok-bg)",
                                   borderColor: "var(--ok-border)",
@@ -405,7 +423,15 @@ export function LibrarySidebar({
                                 }
                           }
                         >
-                          {hasFullArt ? "Art OK" : "Fetch Art"}
+                          {isFetching ? (
+                            <>
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" /> Fetching
+                            </>
+                          ) : hasFullArt ? (
+                            "Art OK"
+                          ) : (
+                            "Fetch Art"
+                          )}
                         </button>
                       </div>
                     </div>

@@ -198,6 +198,7 @@ export interface PhotoLayer {
   originalsize: number[];
   center: number[];
   scale: number;
+  scale_y?: number | null;
   zindex: number;
   frame_index: number | null;
 }
@@ -268,12 +269,18 @@ export interface ArtworkCandidatesResponse {
 
 export interface BulkFetchStatus {
   job_id: string;
+  job_kind?: "bulk" | "select";
   status: "running" | "completed" | "failed";
   total: number;
   completed: number;
   succeeded: number;
   failed: number;
   current_anime: string | null;
+  current_franchise_id?: string | null;
+  current_season_id?: string | null;
+  active_franchise_ids?: string[];
+  stage?: string | null;
+  warnings?: string[];
   errors: string[];
 }
 

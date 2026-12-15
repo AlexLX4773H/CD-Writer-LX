@@ -61,12 +61,18 @@ class ArtworkCandidatesResponse(BaseModel):
 
 class BulkFetchStatus(BaseModel):
     job_id: str
+    job_kind: Literal["bulk", "select"] = "bulk"
     status: Literal["running", "completed", "failed"] = "running"
     total: int = 0
     completed: int = 0
     succeeded: int = 0
     failed: int = 0
     current_anime: str | None = None
+    current_franchise_id: str | None = None
+    current_season_id: str | None = None
+    active_franchise_ids: list[str] = Field(default_factory=list)
+    stage: str | None = None
+    warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 
 
@@ -403,7 +409,15 @@ class ArtworkFetcher:
                                         continue
                                     lang = str(item.get("lang") or "")
                                     likes = float(item.get("likes") or 0)
-                                    lang_boost = 100.0 if lang in ("en", "00", "") else 0.0
+                                    is_textless = lang == "00"
+                                    if is_textless:
+                                        lang_boost = 1000.0
+                                    elif lang == "en":
+                                        lang_boost = 100.0
+                                    elif lang == "":
+                                        lang_boost = 80.0
+                                    else:
+                                        lang_boost = 20.0
                                     raw_season = str(item.get("season") or "").strip()
                                     season_hint: int | None = int(raw_season) if raw_season.isdigit() else None
                                     season_boost = 0.0
@@ -420,11 +434,11 @@ class ArtworkFetcher:
                                             url=url,
                                             preview_url=url,
                                             language=lang or "00",
-                                            is_textless=(lang == "00"),
+                                            is_textless=is_textless,
                                             width=1000,
                                             height=1426,
                                             likes=likes,
-                                            score=1000.0 + lang_boost + season_boost + likes,
+                                            score=650.0 + lang_boost + season_boost + likes,
                                             badge=badge,
                                             season_hint=season_hint,
                                         )
@@ -437,7 +451,7 @@ class ArtworkFetcher:
                                         continue
                                     lang = str(item.get("lang") or "")
                                     likes = float(item.get("likes") or 0)
-                                    lang_boost = 300.0 if lang == "en" else (200.0 if lang == "ja" else (100.0 if lang in ("00", "") else 0.0))
+                                    lang_boost = 800.0 if lang == "en" else (300.0 if lang in ("00", "") else (200.0 if lang == "ja" else 0.0))
                                     w, h = (800, 310) if "hd" in lkey else (400, 155)
                                     logos.append(
                                         ArtworkCandidate(
@@ -450,7 +464,7 @@ class ArtworkFetcher:
                                             width=w,
                                             height=h,
                                             likes=likes,
-                                            score=1000.0 + lang_boost + hd_boost + likes,
+                                            score=600.0 + lang_boost + hd_boost + likes,
                                             badge="Fanart.tv",
                                         )
                                     )
@@ -483,9 +497,10 @@ class ArtworkFetcher:
                             if w and h and h < w:
                                 continue
                             iso = item.get("iso_639_1")
-                            is_textless = iso is None
+                            is_textless = iso in (None, "", "xx")
                             vote = float(item.get("vote_average") or 0.0)
-                            score = 500.0 + (200.0 if is_textless else 80.0) + vote * 10.0 + (w / 1000.0)
+                            lang_boost = 1000.0 if is_textless else (80.0 if iso == "en" else 20.0)
+                            score = 600.0 + lang_boost + vote * 10.0 + (w / 1000.0)
                             posters.append(
                                 ArtworkCandidate(
                                     id=f"tmdb_p_{uuid.uuid4().hex[:8]}",
@@ -510,7 +525,7 @@ class ArtworkFetcher:
                             w = int(item.get("width") or 0)
                             h = int(item.get("height") or 0)
                             vote = float(item.get("vote_average") or 0.0)
-                            lang_boost = 200.0 if iso == "en" else (120.0 if iso == "ja" else 40.0)
+                            lang_boost = 800.0 if iso == "en" else (300.0 if iso in (None, "", "xx") else (200.0 if iso == "ja" else 0.0))
                             logos.append(
                                 ArtworkCandidate(
                                     id=f"tmdb_l_{uuid.uuid4().hex[:8]}",
@@ -522,7 +537,7 @@ class ArtworkFetcher:
                                     width=w or None,
                                     height=h or None,
                                     likes=vote,
-                                    score=500.0 + lang_boost + vote * 10.0 + (w / 1000.0),
+                                    score=550.0 + lang_boost + vote * 10.0 + (w / 1000.0),
                                     badge="TMDB",
                                 )
                             )
@@ -548,9 +563,10 @@ class ArtworkFetcher:
                                 if w and h and h < w:
                                     continue
                                 iso = item.get("iso_639_1")
-                                is_textless = iso is None
+                                is_textless = iso in (None, "", "xx")
                                 vote = float(item.get("vote_average") or 0.0)
-                                score = 720.0 + (200.0 if is_textless else 80.0) + vote * 10.0 + (w / 1000.0)
+                                lang_boost = 1000.0 if is_textless else (80.0 if iso == "en" else 20.0)
+                                score = 600.0 + 250.0 + lang_boost + vote * 10.0 + (w / 1000.0)
                                 posters.append(
                                     ArtworkCandidate(
                                         id=f"tmdb_sp_{uuid.uuid4().hex[:8]}",
@@ -635,6 +651,7 @@ class ArtworkFetcher:
         season_id: str | None = None,
         poster_urls: list[str] | None = None,
         logo_urls: list[str] | None = None,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> tuple[ArtworkInfo, list[str]]:
         """
         Download one or more selected posters/logos into `/config/artwork/<franchise_id>/`
@@ -663,6 +680,8 @@ class ArtworkFetcher:
 
         all_poster_urls = list(dict.fromkeys([u for u in ([poster_url] + list(poster_urls or [])) if u]))
         all_logo_urls = list(dict.fromkeys([u for u in ([logo_url] + list(logo_urls or [])) if u]))
+        total_steps = max(1, len(all_poster_urls) + len(all_logo_urls))
+        done_steps = 0
 
         async def _fetch_bytes(client: httpx.AsyncClient, url: str) -> bytes:
             resp = await self._request_with_retry(client, "GET", url)
@@ -670,7 +689,10 @@ class ArtworkFetcher:
             return resp.content
 
         async def _run(client: httpx.AsyncClient) -> None:
+            nonlocal done_steps
             for idx, p_url in enumerate(all_poster_urls):
+                if progress_callback:
+                    progress_callback(done_steps, total_steps, f"Downloading poster {idx + 1}/{len(all_poster_urls)}")
                 raw_bg = await _fetch_bytes(client, p_url)
                 out_name = "poster.jpg" if idx == 0 else f"poster_{idx + 1}.jpg"
                 out_path = art_dir / out_name
@@ -685,8 +707,13 @@ class ArtworkFetcher:
                         out_path.read_bytes(),
                         warnings,
                     )
+                done_steps += 1
+                if progress_callback:
+                    progress_callback(done_steps, total_steps, f"Saved poster {idx + 1}/{len(all_poster_urls)}")
 
             for idx, l_url in enumerate(all_logo_urls):
+                if progress_callback:
+                    progress_callback(done_steps, total_steps, f"Downloading logo {idx + 1}/{len(all_logo_urls)}")
                 raw_logo = await _fetch_bytes(client, l_url)
                 out_name = "logo.png" if idx == 0 else f"logo_{idx + 1}.png"
                 out_path = art_dir / out_name
@@ -701,6 +728,9 @@ class ArtworkFetcher:
                         out_path.read_bytes(),
                         warnings,
                     )
+                done_steps += 1
+                if progress_callback:
+                    progress_callback(done_steps, total_steps, f"Saved logo {idx + 1}/{len(all_logo_urls)}")
 
         if self._injected_client is not None:
             await _run(self._injected_client)
@@ -749,7 +779,108 @@ class ArtworkFetcher:
         except OSError as exc:
             warnings.append(f"Skipped cd/ write-back (library read-only or inaccessible): {exc}")
 
-    def start_bulk_fetch(self, library: LibraryIndex, settings: AppSettings) -> str:
+    def start_select_job(
+        self,
+        franchise: AnimeFranchise,
+        settings: AppSettings,
+        poster_url: str | None = None,
+        logo_url: str | None = None,
+        provider: str = "fanart",
+        season_id: str | None = None,
+        poster_urls: list[str] | None = None,
+        logo_urls: list[str] | None = None,
+        on_library_refresh: Callable[[], object] | None = None,
+    ) -> BulkFetchStatus:
+        all_p = list(dict.fromkeys([u for u in ([poster_url] + list(poster_urls or [])) if u]))
+        all_l = list(dict.fromkeys([u for u in ([logo_url] + list(logo_urls or [])) if u]))
+        total = max(1, len(all_p) + len(all_l))
+        season_obj = next((s for s in franchise.seasons if s.id == season_id), None) if season_id else None
+        title = season_obj.folder_name if season_obj else franchise.primary_title
+
+        job_id = f"artjob_{uuid.uuid4().hex[:8]}"
+        status = BulkFetchStatus(
+            job_id=job_id,
+            job_kind="select",
+            status="running",
+            total=total,
+            completed=0,
+            current_anime=title,
+            current_franchise_id=franchise.id,
+            current_season_id=season_id,
+            active_franchise_ids=[franchise.id],
+            stage="Starting artwork download...",
+        )
+        self.bulk_jobs[job_id] = status
+        asyncio.create_task(
+            self._run_select_job(
+                job_id=job_id,
+                franchise=franchise,
+                settings=settings,
+                poster_url=poster_url,
+                logo_url=logo_url,
+                poster_urls=poster_urls,
+                logo_urls=logo_urls,
+                season_id=season_id,
+                provider=provider,
+                on_library_refresh=on_library_refresh,
+            )
+        )
+        return status
+
+    async def _run_select_job(
+        self,
+        job_id: str,
+        franchise: AnimeFranchise,
+        settings: AppSettings,
+        poster_url: str | None,
+        logo_url: str | None,
+        poster_urls: list[str] | None,
+        logo_urls: list[str] | None,
+        season_id: str | None,
+        provider: str,
+        on_library_refresh: Callable[[], object] | None = None,
+    ) -> None:
+        job = self.bulk_jobs[job_id]
+        try:
+            def _on_prog(done: int, total: int, stage_msg: str) -> None:
+                job.completed = done
+                job.total = max(1, total)
+                job.stage = stage_msg
+
+            _, warnings = await self.download_and_save_artwork(
+                franchise=franchise,
+                settings=settings,
+                poster_url=poster_url,
+                logo_url=logo_url,
+                poster_urls=poster_urls,
+                logo_urls=logo_urls,
+                season_id=season_id,
+                provider=provider,
+                progress_callback=_on_prog,
+            )
+            job.warnings.extend(warnings)
+            job.stage = "Updating library..."
+            if on_library_refresh is not None:
+                on_library_refresh()
+            job.completed = job.total
+            job.succeeded = 1
+            job.stage = "Done"
+            job.status = "completed"
+        except Exception as exc:
+            job.failed = 1
+            job.errors.append(f"{job.current_anime or franchise.primary_title}: {exc}")
+            job.status = "failed"
+        finally:
+            job.current_franchise_id = None
+            job.current_season_id = None
+            job.active_franchise_ids = []
+
+    def start_bulk_fetch(
+        self,
+        library: LibraryIndex,
+        settings: AppSettings,
+        on_library_refresh: Callable[[], object] | None = None,
+    ) -> str:
         job_id = f"artjob_{uuid.uuid4().hex[:8]}"
         tasks: list[tuple[AnimeFranchise, str | None]] = []
         for f in library.franchises:
@@ -761,9 +892,15 @@ class ArtworkFetcher:
                         continue
                     if s.artwork.inherited or not s.artwork.background_jpg:
                         tasks.append((f, s.id))
-        status = BulkFetchStatus(job_id=job_id, status="running", total=len(tasks))
+        status = BulkFetchStatus(
+            job_id=job_id,
+            job_kind="bulk",
+            status="running",
+            total=len(tasks),
+            stage="Starting bulk artwork fetch...",
+        )
         self.bulk_jobs[job_id] = status
-        asyncio.create_task(self._run_bulk_job(job_id, tasks, settings))
+        asyncio.create_task(self._run_bulk_job(job_id, tasks, settings, on_library_refresh=on_library_refresh))
         return job_id
 
     async def _run_bulk_job(
@@ -771,12 +908,17 @@ class ArtworkFetcher:
         job_id: str,
         targets: list[tuple[AnimeFranchise, str | None]],
         settings: AppSettings,
+        on_library_refresh: Callable[[], object] | None = None,
     ) -> None:
         job = self.bulk_jobs[job_id]
         try:
-            for franchise, season_id in targets:
+            for idx, (franchise, season_id) in enumerate(targets, start=1):
                 season_obj = next((s for s in franchise.seasons if s.id == season_id), None) if season_id else None
                 job.current_anime = season_obj.folder_name if season_obj else franchise.primary_title
+                job.current_franchise_id = franchise.id
+                job.current_season_id = season_id
+                job.active_franchise_ids = [franchise.id]
+                job.stage = f"Searching {job.current_anime}"
                 try:
                     cands = await self.get_candidates(franchise, settings, season_id=season_id)
                     if season_id and season_obj:
@@ -787,7 +929,8 @@ class ArtworkFetcher:
                         best_logo = cands.logos[0] if (not franchise.has_logo and cands.logos) else None
                     if best_poster or best_logo:
                         provider = (best_logo or best_poster).provider  # type: ignore[union-attr]
-                        await self.download_and_save_artwork(
+                        job.stage = f"Downloading {job.current_anime}"
+                        _, warnings = await self.download_and_save_artwork(
                             franchise=franchise,
                             settings=settings,
                             poster_url=best_poster.url if best_poster else None,
@@ -795,6 +938,7 @@ class ArtworkFetcher:
                             provider=provider,
                             season_id=season_id,
                         )
+                        job.warnings.extend(warnings)
                         job.succeeded += 1
                     else:
                         job.failed += 1
@@ -804,9 +948,18 @@ class ArtworkFetcher:
                     job.errors.append(f"{job.current_anime}: {exc}")
                 finally:
                     job.completed += 1
+                if on_library_refresh is not None and (idx % 5 == 0 or idx == len(targets)):
+                    on_library_refresh()
                 await asyncio.sleep(0.35)
             job.current_anime = None
+            job.current_franchise_id = None
+            job.current_season_id = None
+            job.active_franchise_ids = []
+            job.stage = "Done"
             job.status = "completed"
         except Exception as exc:
+            job.current_franchise_id = None
+            job.current_season_id = None
+            job.active_franchise_ids = []
             job.status = "failed"
             job.errors.append(str(exc))

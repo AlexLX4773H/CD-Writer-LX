@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, FolderPlus, Loader2, ShieldAlert, Trash2, X } from "lucide-react";
+import { CheckCircle2, FolderPlus, Loader2, Plus, ShieldAlert, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
-import type { AnimeRootMapping, SettingsPublicResponse } from "../types";
+import type { AnimeRootMapping, PrintMediaPreset, SettingsPublicResponse } from "../types";
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -24,6 +24,10 @@ export function SettingsDrawer({ open, onClose, onSaved }: SettingsDrawerProps) 
   const [perSeasonArt, setPerSeasonArt] = useState(false);
   const [saveMultiVariants, setSaveMultiVariants] = useState(false);
   const [defaultPrintPresetId, setDefaultPrintPresetId] = useState<string>("");
+  const [printPresets, setPrintPresets] = useState<PrintMediaPreset[]>([]);
+  const [newPresetName, setNewPresetName] = useState("");
+  const [newPresetInner, setNewPresetInner] = useState("23");
+  const [newPresetOuter, setNewPresetOuter] = useState("118");
 
   const [fanartKey, setFanartKey] = useState("");
   const [fanartClientKey, setFanartClientKey] = useState("");
@@ -60,6 +64,8 @@ export function SettingsDrawer({ open, onClose, onSaved }: SettingsDrawerProps) 
       setPerSeasonArt(s.per_season_artwork);
       setSaveMultiVariants(s.save_multiple_art_variants);
       setDefaultPrintPresetId(s.default_print_preset_id ?? "");
+      setPrintPresets(s.print_presets ?? []);
+      setNewPresetName("");
       setFanartKey("");
       setFanartClientKey("");
       setTmdbKey("");
@@ -108,6 +114,7 @@ export function SettingsDrawer({ open, onClose, onSaved }: SettingsDrawerProps) 
         save_exports_to_cd_folder: saveExportsToCd,
         per_season_artwork: perSeasonArt,
         save_multiple_art_variants: saveMultiVariants,
+        print_presets: printPresets,
         default_print_preset_id: defaultPrintPresetId || null,
         ...(fanartKey.trim() ? { fanart_tv_api_key: fanartKey.trim() } : {}),
         ...(fanartClientKey.trim() ? { fanart_tv_client_key: fanartClientKey.trim() } : {}),
@@ -438,12 +445,98 @@ export function SettingsDrawer({ open, onClose, onSaved }: SettingsDrawerProps) 
                 className="mt-1 w-full rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-[var(--ink-primary)]"
               >
                 <option value="">Auto by Disc Type (CD → Verb CD, DVD → Hp DVD, BD → Verb BD)</option>
-                {(settings?.print_presets ?? []).map((p) => (
+                {printPresets.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} (Inner {p.inner_mm} mm / Outer {p.outer_mm} mm)
                   </option>
                 ))}
               </select>
+
+              <div className="mt-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5 space-y-2">
+                <div className="text-[11px] font-semibold text-[var(--ink-secondary)]">
+                  Manage Print Targets (120 × 120 mm)
+                </div>
+                <div className="divide-y divide-[var(--border-hairline)] rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] tabular-nums">
+                  {printPresets.map((preset) => (
+                    <div
+                      key={preset.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1 text-[11px]"
+                    >
+                      <span className="font-medium text-[var(--ink-primary)]">{preset.name}</span>
+                      <div className="flex items-center gap-3 text-[var(--ink-muted)]">
+                        <span>
+                          Inner {preset.inner_mm} mm · Outer {preset.outer_mm} mm
+                        </span>
+                        <button
+                          type="button"
+                          disabled={printPresets.length <= 1}
+                          onClick={() => {
+                            setPrintPresets((prev) => prev.filter((p) => p.id !== preset.id));
+                            if (defaultPrintPresetId === preset.id) {
+                              setDefaultPrintPresetId("");
+                            }
+                          }}
+                          className="text-[var(--err-ink)] hover:opacity-80 disabled:opacity-30"
+                          title="Delete print target"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={newPresetName}
+                    onChange={(e) => setNewPresetName(e.target.value)}
+                    placeholder="New target name..."
+                    className="flex-1 min-w-[110px] rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] text-[var(--ink-primary)]"
+                  />
+                  <input
+                    type="number"
+                    min={5}
+                    max={60}
+                    step={1}
+                    value={newPresetInner}
+                    onChange={(e) => setNewPresetInner(e.target.value)}
+                    title="Inner diameter (mm)"
+                    className="w-16 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-1.5 py-1 text-[11px] text-[var(--ink-primary)] tabular-nums"
+                  />
+                  <input
+                    type="number"
+                    min={70}
+                    max={120}
+                    step={1}
+                    value={newPresetOuter}
+                    onChange={(e) => setNewPresetOuter(e.target.value)}
+                    title="Outer diameter (mm)"
+                    className="w-16 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-1.5 py-1 text-[11px] text-[var(--ink-primary)] tabular-nums"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newPresetName.trim()}
+                    onClick={() => {
+                      const trimmed = newPresetName.trim();
+                      if (!trimmed) return;
+                      const inner = Math.max(5, Math.min(60, Number(newPresetInner) || 23));
+                      const outer = Math.max(inner + 10, Math.min(120, Number(newPresetOuter) || 118));
+                      const created: PrintMediaPreset = {
+                        id: `preset_${Date.now().toString(36)}`,
+                        name: trimmed,
+                        inner_mm: Number(inner.toFixed(1)),
+                        outer_mm: Number(outer.toFixed(1)),
+                        media_type: "ANY",
+                      };
+                      setPrintPresets((prev) => [...prev, created]);
+                      setNewPresetName("");
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  >
+                    <Plus className="h-3 w-3" /> Add
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 

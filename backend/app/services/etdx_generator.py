@@ -614,16 +614,38 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
         if raw_bytes is None:
             continue
 
+        w, h = photo.originalsize
+        eff_scale_x = float(photo.scale)
+        eff_scale_y = float(photo.scale_y) if photo.scale_y is not None else eff_scale_x
+        out_w, out_h, out_scale = w, h, eff_scale_x
+
+        if photo.scale_y is not None and abs(eff_scale_y - eff_scale_x) > 1e-4:
+            target_w = max(1, int(round(w * eff_scale_x)))
+            target_h = max(1, int(round(h * eff_scale_y)))
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as src_img:
+                    fmt = "PNG" if filename.lower().endswith(".png") or src_img.mode in ("RGBA", "LA", "P") else "JPEG"
+                    converted = src_img.convert("RGBA" if fmt == "PNG" else "RGB")
+                    stretched = converted.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                    s_buf = io.BytesIO()
+                    if fmt == "PNG":
+                        stretched.save(s_buf, format="PNG")
+                    else:
+                        stretched.save(s_buf, format="JPEG", quality=92)
+                    raw_bytes = s_buf.getvalue()
+                    out_w, out_h, out_scale = target_w, target_h, 1.0
+            except Exception:
+                pass
+
         zip_asset_path = f"{page_id}/{asset_id}/{filename}"
         embedded_assets.append((zip_asset_path, raw_bytes))
 
-        w, h = photo.originalsize
         entry: dict = {
             "imagepath": f"{asset_id}\\{filename}",
-            "originalsize": [w, h],
+            "originalsize": [out_w, out_h],
             "center": [float(photo.center[0]), float(photo.center[1])],
-            "scale": float(photo.scale),
-            "crop": {} if photo.frame_index is not None else {"type": 1, "rect": [0, 0, max(1, w - 1), max(1, h - 1)]},
+            "scale": float(out_scale),
+            "crop": {} if photo.frame_index is not None else {"type": 1, "rect": [0, 0, max(1, out_w - 1), max(1, out_h - 1)]},
             "apfInfo": {"mode": "standard", "level": 5},
             "workSpaceNumber": 1,
             "zindex": int(photo.zindex),
@@ -817,8 +839,9 @@ def render_disc_print_png(cover: CoverConfig) -> bytes:
 
         orig_w = photo.originalsize[0] if photo.originalsize else layer_src.width
         orig_h = photo.originalsize[1] if len(photo.originalsize) > 1 else layer_src.height
+        eff_scale_y = photo.scale_y if photo.scale_y is not None else photo.scale
         target_w = max(1, int(round(orig_w * photo.scale)))
-        target_h = max(1, int(round(orig_h * photo.scale)))
+        target_h = max(1, int(round(orig_h * eff_scale_y)))
         resized = layer_src.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
         cx = half + photo.center[0]

@@ -6,6 +6,7 @@ import {
   Download,
   FolderOutput,
   ImagePlus,
+  Loader2,
   Move,
   Plus,
   RotateCcw,
@@ -31,8 +32,8 @@ interface CoverEditorCanvasProps {
   coversByDisc: Record<number, CoverConfig>;
   selectedDiscIdx: number;
   artCacheBust: number;
+  fetchingFranchiseIds?: Set<string>;
   printPresets: PrintMediaPreset[];
-  onSavePrintPresets: (presets: PrintMediaPreset[]) => Promise<void>;
   onSelectDiscIdx: (discIndex: number) => void;
   onUpdateCover: (discIndex: number, cover: CoverConfig) => void;
   onResetCover: (discIndex: number) => Promise<void>;
@@ -42,6 +43,7 @@ interface CoverEditorCanvasProps {
 
 const CANVAS_PX = 760;
 const EPSON_SIZE = 1701;
+const PX_PER_MM = EPSON_SIZE / 120;
 const SCALE_FACTOR = CANVAS_PX / EPSON_SIZE;
 
 const DISC_TAB_ACCENT: Record<MediaType, string> = {
@@ -50,14 +52,53 @@ const DISC_TAB_ACCENT: Record<MediaType, string> = {
   BD: "disc-sheen-bd",
 };
 
+interface DecimalInputProps {
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  ariaLabel: string;
+  onCommit: (next: number) => void;
+}
+
+function DecimalInput({ value, min, max, step, ariaLabel, onCommit }: DecimalInputProps) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(String(value));
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={focused ? draft : String(value)}
+      aria-label={ariaLabel}
+      onFocus={() => {
+        setFocused(true);
+        setDraft(String(value));
+      }}
+      onBlur={() => setFocused(false)}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        const parsed = parseFloat(raw);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          onCommit(parsed);
+        }
+      }}
+      className="w-full rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[var(--ink-primary)]"
+    />
+  );
+}
+
 export function CoverEditorCanvas({
   plan,
   franchises,
   coversByDisc,
   selectedDiscIdx,
   artCacheBust,
+  fetchingFranchiseIds,
   printPresets,
-  onSavePrintPresets,
   onSelectDiscIdx,
   onUpdateCover,
   onResetCover,
@@ -70,6 +111,7 @@ export function CoverEditorCanvas({
   );
 
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const [ratioLock, setRatioLock] = useState<boolean>(true);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -80,10 +122,6 @@ export function CoverEditorCanvas({
     warning?: string | null;
     error?: string | null;
   } | null>(null);
-  const [newPresetName, setNewPresetName] = useState("");
-  const [newPresetInner, setNewPresetInner] = useState("23");
-  const [newPresetOuter, setNewPresetOuter] = useState("118");
-  const [savingPresets, setSavingPresets] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
@@ -188,8 +226,9 @@ export function CoverEditorCanvas({
 
         const cx = CANVAS_PX / 2 + photo.center[0] * SCALE_FACTOR;
         const cy = CANVAS_PX / 2 + photo.center[1] * SCALE_FACTOR;
+        const effSy = photo.scale_y ?? photo.scale;
         const w = (photo.originalsize[0] || 1000) * photo.scale * SCALE_FACTOR;
-        const h = (photo.originalsize[1] || 1000) * photo.scale * SCALE_FACTOR;
+        const h = (photo.originalsize[1] || 1000) * effSy * SCALE_FACTOR;
 
         if (img && img.naturalWidth > 0) {
           ctx.drawImage(img, cx - w / 2, cy - h / 2, w, h);
@@ -379,7 +418,7 @@ export function CoverEditorCanvas({
     const sorted = [...cover.photos].sort((a, b) => b.zindex - a.zindex);
     for (const p of sorted) {
       const hw = ((p.originalsize[0] || 600) * p.scale) / 2;
-      const hh = ((p.originalsize[1] || 300) * p.scale) / 2;
+      const hh = ((p.originalsize[1] || 300) * (p.scale_y ?? p.scale)) / 2;
       if (Math.abs(epsonX - p.center[0]) <= hw && Math.abs(epsonY - p.center[1]) <= hh) {
         setSelectedLayerId(p.slot_id);
         dragRef.current = {
@@ -582,45 +621,19 @@ export function CoverEditorCanvas({
     });
   };
 
-  const handleAddPrintPreset = async () => {
-    const trimmed = newPresetName.trim();
-    if (!trimmed) return;
-    const inner = Math.max(5, Math.min(60, Number(newPresetInner) || 23));
-    const outer = Math.max(inner + 10, Math.min(120, Number(newPresetOuter) || 118));
-    const created: PrintMediaPreset = {
-      id: `preset_${Date.now().toString(36)}`,
-      name: trimmed,
-      inner_mm: Number(inner.toFixed(1)),
-      outer_mm: Number(outer.toFixed(1)),
-      media_type: "ANY",
-    };
-    setSavingPresets(true);
-    try {
-      await onSavePrintPresets([...printPresets, created]);
-      handleSelectPrintPreset(created);
-      setNewPresetName("");
-    } finally {
-      setSavingPresets(false);
-    }
-  };
-
-  const handleDeleteSelectedPreset = async () => {
-    if (!activePreset || printPresets.length <= 1) return;
-    const remaining = printPresets.filter((p) => p.id !== activePreset.id);
-    setSavingPresets(true);
-    try {
-      await onSavePrintPresets(remaining);
-      if (remaining[0]) {
-        handleSelectPrintPreset(remaining[0]);
-      }
-    } finally {
-      setSavingPresets(false);
-    }
-  };
-
   useEffect(() => {
     setCdPngNotice(null);
   }, [plan?.plan_id, currentDisc?.disc_index]);
+
+  useEffect(() => {
+    if (!cover || !selectedLayerId) return;
+    const p = cover.photos.find((item) => item.slot_id === selectedLayerId);
+    if (p) {
+      setRatioLock(p.scale_y == null || Math.abs(p.scale_y - p.scale) < 1e-4);
+    } else {
+      setRatioLock(true);
+    }
+  }, [selectedLayerId, currentDisc?.disc_index]);
 
   const handleDownloadPrintPng = async () => {
     setDownloadingPng(true);
@@ -917,118 +930,29 @@ export function CoverEditorCanvas({
 
         {/* Right: Inspector Controls */}
         <div className="space-y-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-3.5">
-          {/* Print Target Setting List (120 x 120 mm) */}
-          <div className="space-y-2 border-b border-[var(--border-hairline)] pb-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <span className="text-xs font-bold text-[var(--ink-primary)]">
-                  Printing To — Setting List (120 × 120 mm)
-                </span>
-                <div className="text-[11px] text-[var(--ink-muted)]">
-                  Choose disc/label printable Inner & Outer diameter (mm)
-                </div>
-              </div>
-              <select
-                value={activePreset?.id ?? ""}
-                onChange={(e) => {
-                  const found = printPresets.find((p) => p.id === e.target.value);
-                  if (found) handleSelectPrintPreset(found);
-                }}
-                aria-label="Printing to media preset"
-                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-xs font-semibold text-[var(--ink-primary)]"
-              >
-                {printPresets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.inner_mm} / {p.outer_mm} mm)
-                  </option>
-                ))}
-              </select>
+          {/* Compact Printing To Dropdown */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold text-[var(--ink-primary)]">Printing To</span>
+              <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+                Inner {cover.inner_diameter_mm} mm · Outer {cover.outer_diameter_mm} mm
+              </span>
             </div>
-
-            <div className="overflow-hidden rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] tabular-nums">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-secondary)] border-b border-[var(--border-hairline)]">
-                  <tr>
-                    <th className="px-2.5 py-1.5 font-semibold">Name</th>
-                    <th className="px-2.5 py-1.5 font-semibold text-right">Inner</th>
-                    <th className="px-2.5 py-1.5 font-semibold text-right">Outer</th>
-                    <th className="px-2 py-1.5 font-semibold text-right">mm</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {printPresets.map((preset) => {
-                    const selected = activePreset?.id === preset.id;
-                    return (
-                      <tr
-                        key={preset.id}
-                        onClick={() => handleSelectPrintPreset(preset)}
-                        className={`cursor-pointer transition-colors ${
-                          selected
-                            ? "bg-[var(--dvd-tint)] text-[var(--dvd-ink)] font-semibold"
-                            : "hover:bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
-                        }`}
-                      >
-                        <td className="px-2.5 py-1.5">{preset.name}</td>
-                        <td className="px-2.5 py-1.5 text-right">{preset.inner_mm}</td>
-                        <td className="px-2.5 py-1.5 text-right">{preset.outer_mm}</td>
-                        <td className="px-2.5 py-1.5 text-right text-[10px] text-[var(--ink-muted)]">
-                          {selected ? "Active" : "mm"}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              <div className="flex flex-wrap items-center gap-1.5 flex-1">
-                <input
-                  type="text"
-                  value={newPresetName}
-                  onChange={(e) => setNewPresetName(e.target.value)}
-                  placeholder="New target name..."
-                  className="w-32 flex-1 min-w-[110px] rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] text-[var(--ink-primary)]"
-                />
-                <input
-                  type="number"
-                  min={5}
-                  max={60}
-                  step={1}
-                  value={newPresetInner}
-                  onChange={(e) => setNewPresetInner(e.target.value)}
-                  title="Inner diameter (mm)"
-                  className="w-14 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-1.5 py-1 text-[11px] text-[var(--ink-primary)] tabular-nums"
-                />
-                <input
-                  type="number"
-                  min={70}
-                  max={120}
-                  step={1}
-                  value={newPresetOuter}
-                  onChange={(e) => setNewPresetOuter(e.target.value)}
-                  title="Outer diameter (mm)"
-                  className="w-16 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-1.5 py-1 text-[11px] text-[var(--ink-primary)] tabular-nums"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddPrintPreset}
-                  disabled={savingPresets || !newPresetName.trim()}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                >
-                  <Plus className="h-3 w-3" /> Add
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleDeleteSelectedPreset}
-                disabled={savingPresets || !activePreset || printPresets.length <= 1}
-                className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-              >
-                <Trash2 className="h-3 w-3" /> Delete
-              </button>
-            </div>
+            <select
+              value={activePreset?.id ?? ""}
+              onChange={(e) => {
+                const found = printPresets.find((p) => p.id === e.target.value);
+                if (found) handleSelectPrintPreset(found);
+              }}
+              aria-label="Printing to media preset"
+              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-xs font-semibold text-[var(--ink-primary)]"
+            >
+              {printPresets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.inner_mm} / {p.outer_mm} mm)
+                </option>
+              ))}
+            </select>
           </div>
           {/* Template Controls */}
           <div className="space-y-2 border-b border-[var(--border-hairline)] pb-3">
@@ -1191,25 +1115,204 @@ export function CoverEditorCanvas({
                   </button>
                 </div>
 
-                {activePhoto && (
-                  <input
-                    type="range"
-                    min={0.05}
-                    max={4.5}
-                    step={0.01}
-                    value={activePhoto.scale}
-                    onChange={(e) => {
-                      const val = parseFloat(e.target.value);
-                      onUpdateCover(currentDisc.disc_index, {
-                        ...cover,
-                        photos: cover.photos.map((p) =>
-                          p.slot_id === activePhoto.slot_id ? { ...p, scale: val } : p
-                        ),
-                      });
-                    }}
-                    className="w-full"
-                  />
-                )}
+                {activePhoto && (() => {
+                  const origW = Math.max(1, activePhoto.originalsize[0] || 1000);
+                  const origH = Math.max(1, activePhoto.originalsize[1] || 1000);
+                  const sx = activePhoto.scale;
+                  const sy = activePhoto.scale_y ?? activePhoto.scale;
+                  const xMm = Number(((origW * sx) / PX_PER_MM).toFixed(1));
+                  const yMm = Number(((origH * sy) / PX_PER_MM).toFixed(1));
+
+                  const updatePhotoDims = (nextScale: number, nextScaleY: number | null) => {
+                    onUpdateCover(currentDisc.disc_index, {
+                      ...cover,
+                      photos: cover.photos.map((p) =>
+                        p.slot_id === activePhoto.slot_id
+                          ? { ...p, scale: nextScale, scale_y: nextScaleY }
+                          : p
+                      ),
+                    });
+                  };
+
+                  return (
+                    <div className="space-y-2">
+                      <input
+                        type="range"
+                        min={0.05}
+                        max={4.5}
+                        step={0.01}
+                        value={sx}
+                        onChange={(e) => {
+                          const val = Math.max(0.02, parseFloat(e.target.value) || 0.02);
+                          if (ratioLock) {
+                            updatePhotoDims(Number(val.toFixed(4)), null);
+                          } else {
+                            const factor = sx > 0 ? val / sx : 1;
+                            const scaledY = Number(Math.max(0.02, sy * factor).toFixed(4));
+                            updatePhotoDims(Number(val.toFixed(4)), scaledY);
+                          }
+                        }}
+                        className="w-full"
+                      />
+
+                      <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums">
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] font-medium text-[var(--ink-secondary)]">Scale</span>
+                          <DecimalInput
+                            min={0.02}
+                            max={10}
+                            step={0.01}
+                            value={Number(sx.toFixed(3))}
+                            ariaLabel="Object Scale"
+                            onCommit={(val) => {
+                              if (ratioLock) {
+                                updatePhotoDims(Number(val.toFixed(4)), null);
+                              } else {
+                                const factor = sx > 0 ? val / sx : 1;
+                                updatePhotoDims(
+                                  Number(val.toFixed(4)),
+                                  Number(Math.max(0.02, sy * factor).toFixed(4))
+                                );
+                              }
+                            }}
+                          />
+                        </label>
+
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] font-medium text-[var(--ink-secondary)]">X Size (mm)</span>
+                          <DecimalInput
+                            min={1}
+                            max={400}
+                            step={0.5}
+                            value={xMm}
+                            ariaLabel="X Size (mm)"
+                            onCommit={(nextMm) => {
+                              const nextSx = Number(Math.max(0.02, (nextMm * PX_PER_MM) / origW).toFixed(4));
+                              updatePhotoDims(nextSx, ratioLock ? null : sy);
+                            }}
+                          />
+                        </label>
+
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] font-medium text-[var(--ink-secondary)]">Y Size (mm)</span>
+                          <DecimalInput
+                            min={1}
+                            max={400}
+                            step={0.5}
+                            value={yMm}
+                            ariaLabel="Y Size (mm)"
+                            onCommit={(nextMm) => {
+                              const nextSy = Number(Math.max(0.02, (nextMm * PX_PER_MM) / origH).toFixed(4));
+                              if (ratioLock) {
+                                updatePhotoDims(nextSy, null);
+                              } else {
+                                updatePhotoDims(sx, nextSy);
+                              }
+                            }}
+                          />
+                        </label>
+                      </div>
+
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-primary)] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={ratioLock}
+                          onChange={(e) => {
+                            const nextLock = e.target.checked;
+                            setRatioLock(nextLock);
+                            if (nextLock) {
+                              updatePhotoDims(sx, null);
+                            } else {
+                              updatePhotoDims(sx, sy);
+                            }
+                          }}
+                        />
+                        Ratio Lock (keep X &amp; Y proportional)
+                      </label>
+                    </div>
+                  );
+                })()}
+
+                {activeText && (() => {
+                  const boxW = Math.max(20, activeText.size[0] || 425);
+                  const boxH = Math.max(20, activeText.size[1] || 141);
+                  const curScale = activeText.scale || 1;
+                  const xMm = Number(((boxW * curScale) / PX_PER_MM).toFixed(1));
+                  const yMm = Number(((boxH * curScale) / PX_PER_MM).toFixed(1));
+
+                  const updateTextLayer = (patch: Partial<TextLayer>) => {
+                    onUpdateCover(currentDisc.disc_index, {
+                      ...cover,
+                      messages: cover.messages.map((m) =>
+                        m.layer_id === activeText.layer_id ? { ...m, ...patch } : m
+                      ),
+                    });
+                  };
+
+                  return (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums">
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] font-medium text-[var(--ink-secondary)]">Scale</span>
+                          <DecimalInput
+                            min={0.1}
+                            max={5}
+                            step={0.05}
+                            value={Number(curScale.toFixed(2))}
+                            ariaLabel="Text Scale"
+                            onCommit={(val) => {
+                              updateTextLayer({ scale: Number(val.toFixed(3)) });
+                            }}
+                          />
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] font-medium text-[var(--ink-secondary)]">X Size (mm)</span>
+                          <DecimalInput
+                            min={2}
+                            max={120}
+                            step={0.5}
+                            value={xMm}
+                            ariaLabel="Text X Size (mm)"
+                            onCommit={(nextMm) => {
+                              const nextPx = nextMm * PX_PER_MM;
+                              if (ratioLock) {
+                                updateTextLayer({ scale: Number(Math.max(0.1, nextPx / boxW).toFixed(3)) });
+                              } else {
+                                updateTextLayer({ size: [Math.round(nextPx / curScale), boxH] });
+                              }
+                            }}
+                          />
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] font-medium text-[var(--ink-secondary)]">Y Size (mm)</span>
+                          <DecimalInput
+                            min={2}
+                            max={120}
+                            step={0.5}
+                            value={yMm}
+                            ariaLabel="Text Y Size (mm)"
+                            onCommit={(nextMm) => {
+                              const nextPx = nextMm * PX_PER_MM;
+                              if (ratioLock) {
+                                updateTextLayer({ scale: Number(Math.max(0.1, nextPx / boxH).toFixed(3)) });
+                              } else {
+                                updateTextLayer({ size: [boxW, Math.round(nextPx / curScale)] });
+                              }
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-primary)] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={ratioLock}
+                          onChange={(e) => setRatioLock(e.target.checked)}
+                        />
+                        Ratio Lock
+                      </label>
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -1254,7 +1357,15 @@ export function CoverEditorCanvas({
                         onClick={() => onOpenArtPicker(fr, firstSeasonId)}
                         className="inline-flex items-center gap-1 rounded border border-[var(--dvd-border)] bg-[var(--dvd-tint)] px-2 py-1 text-[11px] font-semibold text-[var(--dvd-ink)] hover:brightness-95"
                       >
-                        <ImagePlus className="h-3 w-3" /> Fetch Art
+                        {fetchingFranchiseIds?.has(fid) ? (
+                          <>
+                            <Loader2 className="h-3 w-3 animate-spin" /> Fetching...
+                          </>
+                        ) : (
+                          <>
+                            <ImagePlus className="h-3 w-3" /> Fetch Art
+                          </>
+                        )}
                       </button>
                       <label className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] px-2 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer">
                         <Upload className="h-3 w-3" /> .jpg

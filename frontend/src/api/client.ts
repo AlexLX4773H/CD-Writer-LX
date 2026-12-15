@@ -104,6 +104,22 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) }
     ),
 
+  startSelectArtworkJob: (
+    franchiseId: string,
+    payload: {
+      poster_url?: string;
+      logo_url?: string;
+      poster_urls?: string[];
+      logo_urls?: string[];
+      season_id?: string;
+      provider?: string;
+    }
+  ) =>
+    apiJson<BulkFetchStatus>(
+      `/api/artwork/select-job/${encodeURIComponent(franchiseId)}`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
   startBulkFetch: () =>
     apiJson<{ job_id: string }>("/api/artwork/fetch-missing", { method: "POST" }),
 

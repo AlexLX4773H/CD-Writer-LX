@@ -1,14 +1,19 @@
 import { useEffect, useState } from "react";
 import { Check, Layers, Loader2, Search, X } from "lucide-react";
 import { api } from "../api/client";
-import type { AnimeFranchise, ArtworkCandidate, ArtworkCandidatesResponse } from "../types";
+import type {
+  AnimeFranchise,
+  ArtworkCandidate,
+  ArtworkCandidatesResponse,
+  BulkFetchStatus,
+} from "../types";
 
 interface ArtworkPickerModalProps {
   franchise: AnimeFranchise | null;
   initialSeasonId?: string;
   defaultMultiSelect?: boolean;
   onClose: () => void;
-  onSaved: () => void;
+  onJobStarted: (job: BulkFetchStatus) => void;
 }
 
 export function ArtworkPickerModal({
@@ -16,7 +21,7 @@ export function ArtworkPickerModal({
   initialSeasonId,
   defaultMultiSelect = false,
   onClose,
-  onSaved,
+  onJobStarted,
 }: ArtworkPickerModalProps) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -50,8 +55,10 @@ export function ArtworkPickerModal({
         seasonId: activeSeason || undefined,
       });
       setData(res);
-      setSelectedPosters(res.posters[0] ? [res.posters[0]] : []);
-      setSelectedLogos(res.logos[0] ? [res.logos[0]] : []);
+      const defaultPoster = res.posters.find((p) => p.is_textless) ?? res.posters[0];
+      const defaultLogo = res.logos.find((l) => l.language === "en") ?? res.logos[0];
+      setSelectedPosters(defaultPoster ? [defaultPoster] : []);
+      setSelectedLogos(defaultLogo ? [defaultLogo] : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to fetch candidates");
     } finally {
@@ -98,7 +105,7 @@ export function ArtworkPickerModal({
     setSaving(true);
     setError(null);
     try {
-      await api.selectArtwork(franchise.id, {
+      const job = await api.startSelectArtworkJob(franchise.id, {
         poster_url: selectedPosters[0]?.url,
         logo_url: selectedLogos[0]?.url,
         poster_urls: selectedPosters.map((p) => p.url),
@@ -106,10 +113,10 @@ export function ArtworkPickerModal({
         season_id: targetSeasonId || undefined,
         provider: selectedLogos[0]?.provider ?? selectedPosters[0]?.provider ?? "fanart",
       });
-      onSaved();
+      onJobStarted(job);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to download artwork");
+      setError(err instanceof Error ? err.message : "Failed to start background artwork save");
     } finally {
       setSaving(false);
     }
@@ -304,6 +311,11 @@ export function ArtworkPickerModal({
                           alt="Poster candidate"
                           className="aspect-[2/3] w-full object-cover bg-[var(--bg-subtle)]"
                         />
+                        {p.is_textless && (
+                          <span className="absolute top-1.5 left-1.5 rounded bg-emerald-700/90 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-white shadow">
+                            No Title
+                          </span>
+                        )}
                         <div className="p-1.5 text-[10px] bg-[var(--bg-card)] border-t border-[var(--border-hairline)] flex items-center justify-between gap-1 tabular-nums">
                           <span className="font-semibold text-[var(--dvd-ink)] truncate">{p.badge}</span>
                           <span className="text-[var(--ink-muted)] shrink-0">

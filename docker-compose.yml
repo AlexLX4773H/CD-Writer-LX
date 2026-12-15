@@ -19,9 +19,9 @@ services:
       - FANART_TV_CLIENT_KEY=${FANART_TV_CLIENT_KEY:-}
       - TMDB_API_KEY=${TMDB_API_KEY:-}
     volumes:
-      # Hard Condition: Mount anime collection read-only by default.
-      # Only change to :rw if enabling additive-only cd/ folder creation.
-      - ${ANIME_HOST_DIR:-L:/Anime/Anime_1}:/media/anime:ro
+      # Mounted :rw strictly for opt-in additive cd/ artwork & export creation.
+      # App enforces resolve_non_destructive_cd_target_any (never modifies/deletes existing files).
+      - ${ANIME_HOST_DIR:-L:/Anime/Anime_1}:/media/anime:rw
       # Optional additional anime mounts (pair with ANIME_EXTRA_ROOTS in .env or Settings UI):
       # - D:/Anime:/media/anime_2:ro
       - ${EXPORTS_HOST_DIR:-./exports}:/exports

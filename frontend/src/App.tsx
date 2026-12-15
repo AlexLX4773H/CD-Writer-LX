@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Disc, Palette } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, Disc, Loader2, Palette, X } from "lucide-react";
 import { api } from "./api/client";
 import { ArtworkPickerModal } from "./components/ArtworkPickerModal";
 import { CoverEditorCanvas } from "./components/CoverEditorCanvas";
@@ -51,6 +51,9 @@ export default function App() {
   const [recommending, setRecommending] = useState(false);
   const [allowPartialRecommend, setAllowPartialRecommend] = useState(false);
   const [coversByDisc, setCoversByDisc] = useState<Record<number, CoverConfig>>({});
+  const coversByDiscRef = useRef<Record<number, CoverConfig>>({});
+  coversByDiscRef.current = coversByDisc;
+  const lastDiscSigRef = useRef<Record<number, string>>({});
 
   const [activeTab, setActiveTab] = useState<"plan" | "cover">("plan");
   const [selectedCoverDiscIdx, setSelectedCoverDiscIdx] = useState<number>(1);
@@ -59,7 +62,7 @@ export default function App() {
     seasonId?: string;
   } | null>(null);
   const [artCacheBust, setArtCacheBust] = useState(0);
-  const [bulkJob, setBulkJob] = useState<BulkFetchStatus | null>(null);
+  const [artJobs, setArtJobs] = useState<BulkFetchStatus[]>([]);
 
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -116,8 +119,33 @@ export default function App() {
     const active = nextPlan.discs.filter((d) => d.segments.length > 0);
     const entries = await Promise.all(
       active.map(async (d) => {
-        const cov = await api.getDefaultCover({ disc: d, plan_id: nextPlan.plan_id });
-        return [d.disc_index, cov] as const;
+        const sig = `${d.media_type}|${d.segments.map((s) => `${s.season_id}:${s.ep_start}-${s.ep_end}`).join(",")}`;
+        const existingCover = coversByDiscRef.current[d.disc_index];
+        const prevSig = lastDiscSigRef.current[d.disc_index];
+        const freshCov = await api.getDefaultCover({ disc: d, plan_id: nextPlan.plan_id });
+
+        if (existingCover && prevSig === sig) {
+          // Preserve manual positions/scale/BD/U edits when only library artwork refreshed
+          const freshBySlot = new Map(freshCov.photos.map((p) => [p.slot_id, p]));
+          const updatedPhotos = existingCover.photos.map((p) => {
+            const fp = freshBySlot.get(p.slot_id);
+            if (!fp || p.role === "badge") return p;
+            if (!p.image_path && fp.image_path) {
+              return { ...p, image_path: fp.image_path, filename: fp.filename, originalsize: fp.originalsize };
+            }
+            return p;
+          });
+          for (const fp of freshCov.photos) {
+            if (fp.role === "logo" && !updatedPhotos.some((p) => p.slot_id === fp.slot_id)) {
+              updatedPhotos.push(fp);
+            }
+          }
+          lastDiscSigRef.current[d.disc_index] = sig;
+          return [d.disc_index, { ...existingCover, photos: updatedPhotos }] as const;
+        }
+
+        lastDiscSigRef.current[d.disc_index] = sig;
+        return [d.disc_index, freshCov] as const;
       })
     );
     const nextCovers: Record<number, CoverConfig> = {};
@@ -129,23 +157,41 @@ export default function App() {
     void recomputePlan();
   }, [recomputePlan]);
 
-  // Poll bulk artwork job
+  // Poll all active background artwork jobs (bulk fetch + modal saves)
+  const runningArtJobs = useMemo(
+    () => artJobs.filter((j) => j.status === "running"),
+    [artJobs]
+  );
+  const runningJobIdsKey = runningArtJobs.map((j) => j.job_id).join(",");
+
   useEffect(() => {
-    if (!bulkJob || bulkJob.status !== "running") return;
+    if (!runningJobIdsKey) return;
+    const idsToPoll = runningJobIdsKey.split(",").filter(Boolean);
     const timer = setInterval(async () => {
       try {
-        const latest = await api.getBulkJob(bulkJob.job_id);
-        setBulkJob(latest);
-        if (latest.status !== "running") {
+        const latestList = await Promise.all(idsToPoll.map((jid) => api.getBulkJob(jid)));
+        let newlyFinished = false;
+        setArtJobs((prev) =>
+          prev.map((oldJob) => {
+            const upd = latestList.find((item) => item.job_id === oldJob.job_id);
+            if (!upd) return oldJob;
+            if (oldJob.status === "running" && upd.status !== "running") {
+              newlyFinished = true;
+            }
+            return upd;
+          })
+        );
+        if (newlyFinished) {
           setArtCacheBust((n) => n + 1);
-          await loadLibrary(true);
+          const lib = await api.getLibrary();
+          setLibrary(lib);
         }
       } catch {
         clearInterval(timer);
       }
-    }, 1200);
+    }, 600);
     return () => clearInterval(timer);
-  }, [bulkJob, loadLibrary]);
+  }, [runningJobIdsKey]);
 
   const handleToggleSeason = (seasonId: string) => {
     setSelectedSeasonIds((prev) => {
@@ -220,18 +266,62 @@ export default function App() {
   const handleFetchMissingArt = async () => {
     const { job_id } = await api.startBulkFetch();
     const status = await api.getBulkJob(job_id);
-    setBulkJob(status);
+    setArtJobs((prev) => [...prev.filter((j) => j.status === "running"), status]);
+  };
+
+  const handleJobStarted = (job: BulkFetchStatus) => {
+    setArtJobs((prev) => [...prev.filter((j) => j.status === "running" || j.job_id === job.job_id), job]);
   };
 
   const handleArtworkSaved = async () => {
     setArtCacheBust((n) => n + 1);
-    await loadLibrary(true);
+    const lib = await api.getLibrary();
+    setLibrary(lib);
   };
 
   const handleSettingsSaved = async () => {
     await loadLibrary(true);
     await recomputePlan();
   };
+
+  const fetchingFranchiseIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const j of runningArtJobs) {
+      if (j.current_franchise_id) set.add(j.current_franchise_id);
+      for (const fid of j.active_franchise_ids ?? []) set.add(fid);
+    }
+    return set;
+  }, [runningArtJobs]);
+
+  const activeHeaderJob =
+    runningArtJobs.find((j) => j.job_kind !== "select") ?? runningArtJobs[0] ?? null;
+
+  const progressTotals = useMemo(() => {
+    if (artJobs.length === 0) return null;
+    const total = Math.max(1, artJobs.reduce((acc, j) => acc + Math.max(1, j.total), 0));
+    const completed = artJobs.reduce(
+      (acc, j) => acc + (j.status === "running" ? j.completed : Math.max(1, j.total)),
+      0
+    );
+    const pct = Math.min(100, Math.round((completed / total) * 100));
+    const allWarnings = artJobs.flatMap((j) => j.warnings ?? []);
+    const allErrors = artJobs.flatMap((j) => j.errors ?? []);
+    const label =
+      runningArtJobs.length > 0
+        ? runningArtJobs
+            .map((j) => `${j.current_anime || "Artwork"} (${j.stage || `${j.completed}/${j.total}`})`)
+            .join(" · ")
+        : `Completed ${artJobs.length} artwork task${artJobs.length === 1 ? "" : "s"}`;
+    return {
+      isRunning: runningArtJobs.length > 0,
+      pct,
+      completed,
+      total,
+      label,
+      warnings: allWarnings,
+      errors: allErrors,
+    };
+  }, [artJobs, runningArtJobs]);
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--ink-primary)] flex flex-col">
@@ -240,7 +330,7 @@ export default function App() {
         plan={plan}
         discs={discs}
         scanning={scanning}
-        bulkJob={bulkJob}
+        bulkJob={activeHeaderJob}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
         onRescan={() => void loadLibrary(true)}
@@ -249,6 +339,64 @@ export default function App() {
         onOpenExport={() => setExportOpen(true)}
       />
 
+      {progressTotals && (
+        <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-2">
+          <div className="mx-auto w-full max-w-[2400px] space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                {progressTotals.isRunning ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--bd-accent)]" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ok-ink)" }} />
+                )}
+                <span className="font-semibold text-[var(--ink-primary)] truncate">
+                  {progressTotals.isRunning ? "Fetching Artwork in Background:" : "Artwork Tasks:"}
+                </span>
+                <span className="text-[var(--ink-secondary)] truncate">{progressTotals.label}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                <span className="text-[11px] font-semibold text-[var(--bd-ink)]">
+                  {progressTotals.completed}/{progressTotals.total} ({progressTotals.pct}%)
+                </span>
+                {!progressTotals.isRunning && (
+                  <button
+                    type="button"
+                    onClick={() => setArtJobs([])}
+                    className="rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                    title="Dismiss artwork progress"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
+              <div
+                className="h-full bg-[var(--bd-accent)] transition-all duration-300"
+                style={{ width: `${progressTotals.pct}%` }}
+              />
+            </div>
+
+            {(progressTotals.warnings.length > 0 || progressTotals.errors.length > 0) && (
+              <div
+                className="flex items-start gap-1.5 rounded border px-2.5 py-1 text-[11px]"
+                style={{
+                  backgroundColor: "var(--warn-bg)",
+                  borderColor: "var(--warn-border)",
+                  color: "var(--warn-ink)",
+                }}
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                <span className="truncate">
+                  {progressTotals.warnings[0] || progressTotals.errors[0]}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <main className="mx-auto w-full max-w-[2400px] flex-1 px-4 py-3 grid grid-cols-1 lg:grid-cols-[minmax(350px,31%)_1fr] xl:grid-cols-[minmax(370px,29%)_1fr] 2xl:grid-cols-[minmax(400px,26%)_1fr] gap-4 items-start">
         <LibrarySidebar
           library={library}
@@ -256,6 +404,7 @@ export default function App() {
           lastDiscRemainingBytes={plan?.last_disc_remaining_bytes ?? 0}
           fittingFranchiseIds={plan?.fitting_franchise_ids}
           fittingSeasonIds={plan?.fitting_season_ids}
+          fetchingFranchiseIds={fetchingFranchiseIds}
           artCacheBust={artCacheBust}
           onToggleSeason={handleToggleSeason}
           onToggleFranchise={handleToggleFranchise}
@@ -346,11 +495,8 @@ export default function App() {
               coversByDisc={coversByDisc}
               selectedDiscIdx={selectedCoverDiscIdx}
               artCacheBust={artCacheBust}
+              fetchingFranchiseIds={fetchingFranchiseIds}
               printPresets={settings?.print_presets ?? []}
-              onSavePrintPresets={async (nextPresets) => {
-                const updated = await api.updateSettings({ print_presets: nextPresets });
-                setSettings(updated);
-              }}
               onSelectDiscIdx={setSelectedCoverDiscIdx}
               onUpdateCover={(idx, cov) =>
                 setCoversByDisc((prev) => ({ ...prev, [idx]: cov }))
@@ -378,7 +524,7 @@ export default function App() {
         initialSeasonId={artPickerTarget?.seasonId}
         defaultMultiSelect={settings?.save_multiple_art_variants ?? false}
         onClose={() => setArtPickerTarget(null)}
-        onSaved={() => void handleArtworkSaved()}
+        onJobStarted={handleJobStarted}
       />
 
       <ExportModal

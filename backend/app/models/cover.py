@@ -21,6 +21,7 @@ class PhotoLayer(BaseModel):
     originalsize: list[int]
     center: list[float]
     scale: float
+    scale_y: float | None = None
     zindex: int
     frame_index: int | None = None
 

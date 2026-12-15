@@ -88,11 +88,42 @@ async def select_artwork(
     return SelectArtworkResponse(artwork=artwork, warnings=warnings)
 
 
+@router.post("/select-job/{franchise_id}", response_model=BulkFetchStatus)
+async def select_artwork_background(
+    franchise_id: str,
+    payload: SelectArtworkRequest,
+    container: AppContainer = Depends(get_container),
+) -> BulkFetchStatus:
+    lib = container.get_library(force_scan=False)
+    franchise = next((f for f in lib.franchises if f.id == franchise_id), None)
+    if franchise is None:
+        raise HTTPException(status_code=404, detail="Franchise not found")
+    if not payload.poster_url and not payload.logo_url and not payload.poster_urls and not payload.logo_urls:
+        raise HTTPException(status_code=400, detail="Provide poster_url(s) and/or logo_url(s)")
+
+    settings = container.store.get_settings()
+    return container.fetcher.start_select_job(
+        franchise=franchise,
+        settings=settings,
+        poster_url=payload.poster_url,
+        logo_url=payload.logo_url,
+        poster_urls=payload.poster_urls,
+        logo_urls=payload.logo_urls,
+        season_id=payload.season_id,
+        provider=payload.provider,
+        on_library_refresh=lambda: container.get_library(force_scan=True),
+    )
+
+
 @router.post("/fetch-missing")
 async def start_bulk_artwork_fetch(container: AppContainer = Depends(get_container)) -> dict[str, str]:
     lib = container.get_library(force_scan=False)
     settings = container.store.get_settings()
-    job_id = container.fetcher.start_bulk_fetch(lib, settings)
+    job_id = container.fetcher.start_bulk_fetch(
+        lib,
+        settings,
+        on_library_refresh=lambda: container.get_library(force_scan=True),
+    )
     return {"job_id": job_id}
 
 

@@ -299,3 +299,53 @@ def test_bd_badge_and_uncensored_u_overlays(tmp_path: Path):
 
     png_bytes = render_disc_print_png(cover)
     assert png_bytes.startswith(b"\x89PNG")
+
+
+def test_non_uniform_scale_y_renders_and_exports_cleanly(tmp_path: Path):
+    settings = AppSettings()
+    bg, logo = _make_art(tmp_path / "art_stretch", "stretch", (30, 50, 70), (200, 180, 60))
+    fr = _make_fr("f_s", "Stretch Show", bg, logo)
+    lib = LibraryIndex(scanned_at="2026-01-01T00:00:00Z", container_root="/media/anime", franchises=[fr])
+
+    disc = PlannedDisc(
+        disc_index=1,
+        media_type="DVD",
+        usable_capacity_bytes=4_620_000_000,
+        used_bytes=500_000_000,
+        remaining_bytes=4_120_000_000,
+        fill_percent=10.8,
+        segments=[
+            DiscSegment(
+                franchise_id="f_s",
+                franchise_name="Stretch Show",
+                season_id="f_s_s1",
+                season_folder_name="Stretch Show",
+                season_relative_dir="Anime_1/Stretch Show",
+                season_container_dir="/media/anime/Anime_1/Stretch Show",
+                season_mtime="2026-01-01 00:00:00",
+                season_number=1,
+                kind="season",
+                episodes=fr.seasons[0].episodes,
+                segment_size_bytes=500_000_000,
+                ep_start=1.0,
+                ep_end=1.0,
+            )
+        ],
+        distinct_franchises=["f_s"],
+        suggested_label_text={"f_s": None},
+    )
+    cover = build_default_cover_config(disc, lib, settings)
+    logo_layer = next(p for p in cover.photos if p.role == "logo")
+    logo_layer.scale = 0.5
+    logo_layer.scale_y = 0.25
+
+    raw_etdx = generate_etdx_bytes(cover)
+    with zipfile.ZipFile(io.BytesIO(raw_etdx)) as zf:
+        page_id = json.loads(zf.read("page.json").decode("utf-8"))[0]
+        info = json.loads(zf.read(f"{page_id}/_info.json").decode("utf-8"))
+        exported_logo = info["editedPaperSize"]["photos"][1]
+        assert exported_logo["originalsize"] == [400, 78]  # round(800*0.5) x round(310*0.25)
+        assert exported_logo["scale"] == 1.0
+
+    png_bytes = render_disc_print_png(cover)
+    assert png_bytes.startswith(b"\x89PNG")
