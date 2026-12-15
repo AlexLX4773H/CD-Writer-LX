@@ -435,3 +435,105 @@ def test_artwork_job_cancel_and_settings_stats(tmp_path: Path):
     lib_after2 = client.get("/api/library").json()
     beta_after2 = next(f for f in lib_after2["franchises"] if "Beta" in f["primary_title"])
     assert beta_after2["has_poster"] is False and beta_after2["has_logo"] is False
+
+
+def test_export_and_save_png_copy_poster_and_logo_to_cd_plus_sd_asset(tmp_path: Path):
+    anime_root = tmp_path / "anime"
+    cfg_root = tmp_path / "config"
+    exp_root = tmp_path / "exports"
+
+    s1 = anime_root / "Test Show"
+    s1.mkdir(parents=True)
+    (s1 / "Test Show - 01.mkv").write_bytes(b"t" * 200_000)
+
+    e1 = anime_root / "Export Show"
+    e1.mkdir(parents=True)
+    (e1 / "Export Show - 01.mkv").write_bytes(b"e" * 200_000)
+
+    container = AppContainer(anime_root=anime_root, config_root=cfg_root, export_root=exp_root)
+    client = TestClient(create_app(container=container))
+
+    # SD badge asset endpoint serves sd-icon.png
+    r_sd = client.get("/api/covers/assets/sd-badge")
+    assert r_sd.status_code == 200
+    assert r_sd.headers["content-type"] == "image/png"
+    assert r_sd.content.startswith(b"\x89PNG")
+
+    lib = client.get("/api/library").json()
+    fr_test = next(f for f in lib["franchises"] if f["primary_title"] == "Test Show")
+    fr_exp = next(f for f in lib["franchises"] if f["primary_title"] == "Export Show")
+
+    # Seed fetched artwork inside /config/artwork for both franchises (not in cd/ yet)
+    for fr in (fr_test, fr_exp):
+        art_dir = cfg_root / "artwork" / fr["id"]
+        art_dir.mkdir(parents=True)
+        Image.new("RGB", (1000, 1426), (40, 80, 120)).save(art_dir / "poster.jpg")
+        Image.new("RGBA", (800, 310), (200, 80, 40, 255)).save(art_dir / "logo.png")
+        (art_dir / "meta.json").write_text('{"provider": "fanart"}', encoding="utf-8")
+
+    lib = client.post("/api/library/scan").json()
+    fr_test = next(f for f in lib["franchises"] if f["primary_title"] == "Test Show")
+    fr_exp = next(f for f in lib["franchises"] if f["primary_title"] == "Export Show")
+
+    # 1) Save PNG to cd/ must also save Test Show.jpg + Test Show.png into Test Show/cd/
+    plan_test = client.post(
+        "/api/plan/compute",
+        json={"selected_season_ids": [fr_test["seasons"][0]["id"]], "discs": ["DVD"]},
+    ).json()
+    cov_test = client.post("/api/covers/default", json={"disc": plan_test["discs"][0]}).json()
+
+    r_png = client.post("/api/covers/save-png-to-cd", json={"cover": cov_test, "plan_id": plan_test["plan_id"]})
+    assert r_png.status_code == 200
+    png_body = r_png.json()
+    assert png_body["warning"] is None
+    assert (s1 / "cd" / "Test Show_disc1_120mm.png").is_file()
+    assert (s1 / "cd" / "Test Show.jpg").is_file()
+    assert (s1 / "cd" / "Test Show.png").is_file()
+    assert len(png_body["extra_saved_paths"]) == 2
+
+    # Second Save PNG to cd/ adds a new _120mm_1.png without creating duplicate Test Show_1.jpg/.png
+    r_png2 = client.post("/api/covers/save-png-to-cd", json={"cover": cov_test, "plan_id": plan_test["plan_id"]})
+    assert r_png2.status_code == 200
+    assert r_png2.json()["extra_saved_paths"] == []
+    assert not (s1 / "cd" / "Test Show_1.jpg").exists()
+
+    # 2) Exporting with save_to_cd_folder=True saves Export Show.jpg + Export Show.png alongside .dxp/.etdx
+    plan_exp = client.post(
+        "/api/plan/compute",
+        json={"selected_season_ids": [fr_exp["seasons"][0]["id"]], "discs": ["DVD"]},
+    ).json()
+    cov_exp = client.post("/api/covers/default", json={"disc": plan_exp["discs"][0]}).json()
+    r_exp = client.post(
+        "/api/export/bundle",
+        json={"plan": plan_exp, "covers": [cov_exp], "job_name": "with_art", "save_to_cd_folder": True},
+    )
+    assert r_exp.status_code == 200
+    exp_body = r_exp.json()
+    assert exp_body["warnings"] == []
+    assert (e1 / "cd" / "Export Show.jpg").is_file()
+    assert (e1 / "cd" / "Export Show.png").is_file()
+    assert any(p.endswith("Export Show.jpg") for p in exp_body["cd_written_paths"])
+    assert any(p.endswith("Export Show.png") for p in exp_body["cd_written_paths"])
+
+    # Also verify /api/export/dxp writes artwork to cd/ when artwork wasn't already in cd/
+    e2 = anime_root / "DXP Art Show"
+    e2.mkdir(parents=True)
+    (e2 / "DXP Art Show - 01.mkv").write_bytes(b"d" * 200_000)
+    lib2 = client.post("/api/library/scan").json()
+    fr_e2 = next(f for f in lib2["franchises"] if f["primary_title"] == "DXP Art Show")
+    art_e2 = cfg_root / "artwork" / fr_e2["id"]
+    art_e2.mkdir(parents=True)
+    Image.new("RGB", (1000, 1426), (90, 60, 30)).save(art_e2 / "poster.jpg")
+    Image.new("RGBA", (800, 310), (40, 200, 100, 255)).save(art_e2 / "logo.png")
+    client.post("/api/library/scan")
+    plan_e2 = client.post(
+        "/api/plan/compute",
+        json={"selected_season_ids": [fr_e2["seasons"][0]["id"]], "discs": ["CD"]},
+    ).json()
+    r_dxp = client.post(
+        "/api/export/dxp",
+        json={"plan": plan_e2, "job_name": "dxp_art", "save_to_cd_folder": True},
+    )
+    assert r_dxp.status_code == 200
+    assert (e2 / "cd" / "DXP Art Show.jpg").is_file()
+    assert (e2 / "cd" / "DXP Art Show.png").is_file()

@@ -14,7 +14,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { api, artImageUrl, BD_BADGE_TOKEN, bdBadgeUrl } from "../api/client";
+import { api, artImageUrl, BD_BADGE_TOKEN, bdBadgeUrl, SD_BADGE_TOKEN, sdBadgeUrl } from "../api/client";
 import type {
   AnimeFranchise,
   BurnPlan,
@@ -119,6 +119,7 @@ export function CoverEditorCanvas({
   const [savingCdPng, setSavingCdPng] = useState(false);
   const [cdPngNotice, setCdPngNotice] = useState<{
     savedPath?: string | null;
+    extraSavedPaths?: string[];
     warning?: string | null;
     error?: string | null;
   } | null>(null);
@@ -160,6 +161,9 @@ export function CoverEditorCanvas({
     const resolvePhotoUrl = (p: PhotoLayer): string | null => {
       if (p.image_path === BD_BADGE_TOKEN) {
         return bdBadgeUrl();
+      }
+      if (p.image_path === SD_BADGE_TOKEN) {
+        return sdBadgeUrl();
       }
       const fr = franchiseMap[p.franchise_id];
       const hasArt = p.role === "background" ? fr?.has_poster : fr?.has_logo;
@@ -657,7 +661,11 @@ export function CoverEditorCanvas({
     setCdPngNotice(null);
     try {
       const res = await api.saveCoverPngToCd(cover, plan.plan_id);
-      setCdPngNotice({ savedPath: res.saved_path, warning: res.warning });
+      setCdPngNotice({
+        savedPath: res.saved_path,
+        extraSavedPaths: res.extra_saved_paths,
+        warning: res.warning,
+      });
     } catch (err) {
       setCdPngNotice({ error: (err as Error).message });
     } finally {
@@ -669,6 +677,9 @@ export function CoverEditorCanvas({
   const activeText = cover.messages.find((m) => m.layer_id === selectedLayerId) ?? null;
   const hasBdBadge = cover.photos.some(
     (p) => p.slot_id === "bd_badge" || p.image_path === BD_BADGE_TOKEN
+  );
+  const hasSdBadge = cover.photos.some(
+    (p) => p.slot_id === "sd_badge" || p.image_path === SD_BADGE_TOKEN
   );
   const hasUncensoredU = cover.messages.some(
     (m) => m.layer_id === "uncensored_u" || m.content.trim().toUpperCase() === "U"
@@ -703,6 +714,37 @@ export function CoverEditorCanvas({
       photos: [...cover.photos, badgeLayer],
     });
     setSelectedLayerId("bd_badge");
+  };
+
+  const handleToggleSdBadge = () => {
+    if (hasSdBadge) {
+      onUpdateCover(currentDisc.disc_index, {
+        ...cover,
+        photos: cover.photos.filter(
+          (p) => p.slot_id !== "sd_badge" && p.image_path !== SD_BADGE_TOKEN
+        ),
+      });
+      if (selectedLayerId === "sd_badge") setSelectedLayerId(null);
+      return;
+    }
+    const sdLayer: PhotoLayer = {
+      slot_id: "sd_badge",
+      role: "badge",
+      side: "full",
+      franchise_id: "",
+      image_path: SD_BADGE_TOKEN,
+      filename: "sd-icon.png",
+      originalsize: [512, 512],
+      center: [0, 410],
+      scale: 0.28,
+      zindex: 1004,
+      frame_index: null,
+    };
+    onUpdateCover(currentDisc.disc_index, {
+      ...cover,
+      photos: [...cover.photos, sdLayer],
+    });
+    setSelectedLayerId("sd_badge");
   };
 
   const handleToggleUncensoredU = () => {
@@ -828,6 +870,19 @@ export function CoverEditorCanvas({
 
           <button
             type="button"
+            onClick={handleToggleSdBadge}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-bold transition ${
+              hasSdBadge
+                ? "border-[var(--dvd-border)] bg-[var(--dvd-tint)] text-[var(--dvd-ink)] ring-1 ring-[var(--dvd-accent)]/50"
+                : "border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            }`}
+            title="Toggle SD icon (sd-icon.png) below the BD position on this disc"
+          >
+            SD
+          </button>
+
+          <button
+            type="button"
             onClick={handleToggleUncensoredU}
             className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-bold transition ${
               hasUncensoredU
@@ -866,7 +921,7 @@ export function CoverEditorCanvas({
             onClick={handleSavePngToCd}
             disabled={savingCdPng}
             className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-3 py-1 text-xs font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-            title="Save 120x120 mm Print PNG additively into the first anime's lowest season cd/ folder"
+            title="Save 120x120 mm Print PNG + active poster (.jpg) and logo (.png) additively into the first anime's lowest season cd/ folder"
           >
             <FolderOutput className="h-3.5 w-3.5" />
             {savingCdPng ? "Saving PNG..." : "Save PNG to cd/"}
@@ -897,9 +952,17 @@ export function CoverEditorCanvas({
         >
           {cdPngNotice.error && <span>Could not save PNG to `cd/`: {cdPngNotice.error}</span>}
           {cdPngNotice.savedPath && (
-            <span>
-              Saved Print PNG additively to <span className="font-mono">{cdPngNotice.savedPath}</span>
-            </span>
+            <div className="space-y-0.5">
+              <div>
+                Saved Print PNG additively to <span className="font-mono">{cdPngNotice.savedPath}</span>
+              </div>
+              {cdPngNotice.extraSavedPaths && cdPngNotice.extraSavedPaths.length > 0 && (
+                <div className="text-[11px]">
+                  Also saved artwork to `cd/`:{" "}
+                  <span className="font-mono">{cdPngNotice.extraSavedPaths.join(", ")}</span>
+                </div>
+              )}
+            </div>
           )}
           {!cdPngNotice.error && cdPngNotice.warning && (
             <span className={cdPngNotice.savedPath ? "block mt-1" : ""}>{cdPngNotice.warning}</span>
@@ -1010,6 +1073,8 @@ export function CoverEditorCanvas({
                 const label =
                   p.slot_id === "bd_badge"
                     ? "BD Badge"
+                    : p.slot_id === "sd_badge"
+                    ? "SD Badge"
                     : p.role === "background"
                     ? `BG (${p.side})`
                     : `Logo (${p.side})`;
@@ -1085,7 +1150,7 @@ export function CoverEditorCanvas({
                     className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                     title="Center horizontally (X = 0)"
                   >
-                    <AlignCenterHorizontal className="h-3.5 w-3.5" /> Center H
+                    <AlignCenterVertical className="h-3.5 w-3.5" /> Center H
                   </button>
                   <button
                     type="button"
@@ -1098,7 +1163,7 @@ export function CoverEditorCanvas({
                     className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                     title="Center vertically (Y = 0)"
                   >
-                    <AlignCenterVertical className="h-3.5 w-3.5" /> Center V
+                    <AlignCenterHorizontal className="h-3.5 w-3.5" /> Center V
                   </button>
                   <button
                     type="button"
@@ -1518,7 +1583,7 @@ export function CoverEditorCanvas({
                         className="rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                         title="Center horizontally"
                       >
-                        <AlignCenterHorizontal className="h-3.5 w-3.5" />
+                        <AlignCenterVertical className="h-3.5 w-3.5" />
                       </button>
                       <button
                         type="button"
@@ -1526,7 +1591,7 @@ export function CoverEditorCanvas({
                         className="rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                         title="Center vertically"
                       >
-                        <AlignCenterVertical className="h-3.5 w-3.5" />
+                        <AlignCenterHorizontal className="h-3.5 w-3.5" />
                       </button>
                       <button
                         type="button"

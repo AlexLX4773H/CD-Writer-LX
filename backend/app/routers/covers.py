@@ -10,9 +10,15 @@ from app.config import resolve_non_destructive_cd_target_any
 from app.deps import AppContainer, get_container
 from app.models.cover import ColorPair, CoverConfig
 from app.models.planner import PlannedDisc
+from app.services.cd_art_writer import resolve_franchise_lowest_dir, try_write_disc_artwork_to_cd
 from app.services.color_extractor import extract_colors_from_image
 from app.services.dxp_generator import sanitize_windows_filename
-from app.services.etdx_generator import build_default_cover_config, get_bd_badge_path, render_disc_print_png
+from app.services.etdx_generator import (
+    build_default_cover_config,
+    get_bd_badge_path,
+    get_sd_badge_path,
+    render_disc_print_png,
+)
 
 router = APIRouter(prefix="/api/covers", tags=["covers"])
 
@@ -87,6 +93,14 @@ def get_bd_badge_asset() -> Response:
     return Response(content=bd_path.read_bytes(), media_type="image/png")
 
 
+@router.get("/assets/sd-badge")
+def get_sd_badge_asset() -> Response:
+    sd_path = get_sd_badge_path()
+    if sd_path is None or not sd_path.is_file():
+        raise HTTPException(status_code=404, detail="SD badge asset not found")
+    return Response(content=sd_path.read_bytes(), media_type="image/png")
+
+
 @router.get("/colors/{franchise_id}", response_model=ColorPair)
 def get_franchise_colors(
     franchise_id: str,
@@ -142,34 +156,57 @@ def save_cover_png_to_cd(
 ) -> dict[str, object]:
     lib = container.get_library(force_scan=False)
     cover = payload.cover
+    disc = None
+    if payload.plan_id and payload.plan_id in container.recent_plans:
+        disc = next(
+            (d for d in container.recent_plans[payload.plan_id].discs if d.disc_index == cover.disc_index),
+            None,
+        )
+
     first_fid = cover.featured_franchise_ids[0] if cover.featured_franchise_ids else None
-    if not first_fid and payload.plan_id and payload.plan_id in container.recent_plans:
-        disc = next((d for d in container.recent_plans[payload.plan_id].discs if d.disc_index == cover.disc_index), None)
-        if disc and disc.distinct_franchises:
-            first_fid = disc.distinct_franchises[0]
+    if not first_fid and disc and disc.distinct_franchises:
+        first_fid = disc.distinct_franchises[0]
 
     fr = next((f for f in lib.franchises if f.id == first_fid), None) if first_fid else None
-    if not fr or not fr.seasons:
+    target_dir = resolve_franchise_lowest_dir(first_fid, lib, disc=disc) if first_fid else None
+    if not fr or target_dir is None:
         raise HTTPException(status_code=404, detail="Target anime season folder not found")
-
-    kind_prio = {"season": 0, "movie": 1, "ova": 2, "special": 3}
-    non_empty = [s for s in fr.seasons if not s.is_empty] or list(fr.seasons)
-    lowest = min(non_empty, key=lambda s: (kind_prio.get(s.kind, 9), s.season_number, s.folder_name.lower()))
 
     slug = sanitize_windows_filename(fr.primary_title, max_len=60)
     filename = f"{slug}_disc{cover.disc_index}_120mm.png"
     png_bytes = render_disc_print_png(cover)
+    art_warnings: list[str] = []
 
     try:
         target = resolve_non_destructive_cd_target_any(
             container.get_allowed_anime_roots(),
-            Path(lowest.container_dir),
+            target_dir,
             filename,
         )
         if target is None:
-            return {"saved_path": None, "warning": f"Folder '{lowest.container_dir}' is outside configured anime roots."}
+            return {
+                "saved_path": None,
+                "extra_saved_paths": [],
+                "warning": f"Folder '{target_dir}' is outside configured anime roots.",
+            }
         if not target.exists():
             target.write_bytes(png_bytes)
-        return {"saved_path": str(target), "warning": None}
+        extra_paths = try_write_disc_artwork_to_cd(
+            container=container,
+            target_dir=target_dir,
+            library=lib,
+            disc=disc,
+            cover=cover,
+            warnings=art_warnings,
+        )
+        return {
+            "saved_path": str(target),
+            "extra_saved_paths": extra_paths,
+            "warning": "; ".join(art_warnings) if art_warnings else None,
+        }
     except OSError as exc:
-        return {"saved_path": None, "warning": f"Mount appears read-only (:ro): {exc}"}
+        return {
+            "saved_path": None,
+            "extra_saved_paths": [],
+            "warning": f"Mount appears read-only (:ro): {exc}",
+        }

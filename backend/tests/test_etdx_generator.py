@@ -6,9 +6,16 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from app.db.store import AppSettings
+from app.models.cover import PhotoLayer
 from app.models.library import AnimeFranchise, ArtworkInfo, EpisodeItem, LibraryIndex, SeasonEntry
 from app.models.planner import DiscSegment, PlannedDisc
-from app.services.etdx_generator import build_default_cover_config, generate_etdx_bytes, render_disc_print_png
+from app.services.etdx_generator import (
+    SD_BADGE_TOKEN,
+    build_default_cover_config,
+    generate_etdx_bytes,
+    get_sd_badge_path,
+    render_disc_print_png,
+)
 
 
 def _make_art(dir_path: Path, name: str, bg_color: tuple[int, int, int], logo_color: tuple[int, int, int]) -> tuple[str, str]:
@@ -301,6 +308,67 @@ def test_bd_badge_and_uncensored_u_overlays(tmp_path: Path):
     assert png_bytes.startswith(b"\x89PNG")
 
 
+def test_sd_badge_asset_and_manual_render(tmp_path: Path):
+    sd_path = get_sd_badge_path()
+    assert sd_path is not None and sd_path.is_file()
+
+    settings = AppSettings()
+    bg, logo = _make_art(tmp_path / "art_sd", "sdshow", (20, 40, 80), (220, 220, 220))
+    fr = _make_fr("f_sd", "SD Show", bg, logo)
+    lib = LibraryIndex(scanned_at="2026-01-01T00:00:00Z", container_root="/media/anime", franchises=[fr])
+
+    disc = PlannedDisc(
+        disc_index=1,
+        media_type="DVD",
+        usable_capacity_bytes=4_620_000_000,
+        used_bytes=500_000_000,
+        remaining_bytes=4_120_000_000,
+        fill_percent=10.8,
+        segments=[
+            DiscSegment(
+                franchise_id="f_sd",
+                franchise_name="SD Show",
+                season_id="f_sd_s1",
+                season_folder_name="SD Show",
+                season_relative_dir="Anime_1/SD Show",
+                season_container_dir="/media/anime/Anime_1/SD Show",
+                season_mtime="2026-01-01 00:00:00",
+                season_number=1,
+                kind="season",
+                episodes=fr.seasons[0].episodes,
+                segment_size_bytes=500_000_000,
+                ep_start=1.0,
+                ep_end=1.0,
+            )
+        ],
+        distinct_franchises=["f_sd"],
+        suggested_label_text={"f_sd": None},
+    )
+    cover = build_default_cover_config(disc, lib, settings)
+    assert not any(p.slot_id == "sd_badge" for p in cover.photos)
+
+    cover.photos.append(
+        PhotoLayer(
+            slot_id="sd_badge",
+            role="badge",
+            side="full",
+            franchise_id="",
+            image_path=SD_BADGE_TOKEN,
+            filename="sd-icon.png",
+            originalsize=[512, 512],
+            center=[0.0, 410.0],
+            scale=0.28,
+            zindex=1004,
+        )
+    )
+    raw_etdx = generate_etdx_bytes(cover)
+    with zipfile.ZipFile(io.BytesIO(raw_etdx)) as zf:
+        assert any(name.endswith("/sd-icon.png") for name in zf.namelist())
+
+    png_bytes = render_disc_print_png(cover)
+    assert png_bytes.startswith(b"\x89PNG")
+
+
 def test_non_uniform_scale_y_renders_and_exports_cleanly(tmp_path: Path):
     settings = AppSettings()
     bg, logo = _make_art(tmp_path / "art_stretch", "stretch", (30, 50, 70), (200, 180, 60))
@@ -346,6 +414,67 @@ def test_non_uniform_scale_y_renders_and_exports_cleanly(tmp_path: Path):
         exported_logo = info["editedPaperSize"]["photos"][1]
         assert exported_logo["originalsize"] == [400, 78]  # round(800*0.5) x round(310*0.25)
         assert exported_logo["scale"] == 1.0
+
+    png_bytes = render_disc_print_png(cover)
+    assert png_bytes.startswith(b"\x89PNG")
+
+
+def test_sd_badge_asset_and_manual_render(tmp_path: Path):
+    sd_path = get_sd_badge_path()
+    assert sd_path is not None and sd_path.is_file()
+
+    settings = AppSettings()
+    bg, logo = _make_art(tmp_path / "art_sd", "sdshow", (20, 40, 80), (220, 220, 220))
+    fr = _make_fr("f_sd", "SD Show", bg, logo)
+    lib = LibraryIndex(scanned_at="2026-01-01T00:00:00Z", container_root="/media/anime", franchises=[fr])
+
+    disc = PlannedDisc(
+        disc_index=1,
+        media_type="DVD",
+        usable_capacity_bytes=4_620_000_000,
+        used_bytes=500_000_000,
+        remaining_bytes=4_120_000_000,
+        fill_percent=10.8,
+        segments=[
+            DiscSegment(
+                franchise_id="f_sd",
+                franchise_name="SD Show",
+                season_id="f_sd_s1",
+                season_folder_name="SD Show",
+                season_relative_dir="Anime_1/SD Show",
+                season_container_dir="/media/anime/Anime_1/SD Show",
+                season_mtime="2026-01-01 00:00:00",
+                season_number=1,
+                kind="season",
+                episodes=fr.seasons[0].episodes,
+                segment_size_bytes=500_000_000,
+                ep_start=1.0,
+                ep_end=1.0,
+            )
+        ],
+        distinct_franchises=["f_sd"],
+        suggested_label_text={"f_sd": None},
+    )
+    cover = build_default_cover_config(disc, lib, settings)
+    assert not any(p.slot_id == "sd_badge" for p in cover.photos)
+
+    cover.photos.append(
+        PhotoLayer(
+            slot_id="sd_badge",
+            role="badge",
+            side="full",
+            franchise_id="",
+            image_path=SD_BADGE_TOKEN,
+            filename="sd-icon.png",
+            originalsize=[512, 512],
+            center=[0.0, 410.0],
+            scale=0.28,
+            zindex=1004,
+        )
+    )
+    raw_etdx = generate_etdx_bytes(cover)
+    with zipfile.ZipFile(io.BytesIO(raw_etdx)) as zf:
+        assert any(name.endswith("/sd-icon.png") for name in zf.namelist())
 
     png_bytes = render_disc_print_png(cover)
     assert png_bytes.startswith(b"\x89PNG")

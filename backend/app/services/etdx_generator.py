@@ -18,6 +18,7 @@ from app.services.dxp_generator import sanitize_windows_filename
 
 _ID_ALPHABET = string.ascii_letters + string.digits
 BD_BADGE_TOKEN = "__BD_BADGE__"
+SD_BADGE_TOKEN = "__SD_BADGE__"
 UNCENSORED_U_COLOR = [245, 153, 185, 255]
 UNCENSORED_U_OUTLINE = [0, 0, 0, 255]
 
@@ -27,6 +28,15 @@ def get_bd_badge_path() -> Path | None:
     candidates = [
         Path(__file__).resolve().parents[1] / "assets" / "Blu-ray_Disc.svg.png",
         Path(__file__).resolve().parents[3] / "docs" / "Blu-ray_Disc.svg.png",
+    ]
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def get_sd_badge_path() -> Path | None:
+    """Resolve bundled SD badge PNG inside app/assets or fallback docs/."""
+    candidates = [
+        Path(__file__).resolve().parents[1] / "assets" / "sd-icon.png",
+        Path(__file__).resolve().parents[3] / "docs" / "sd-icon.png",
     ]
     return next((p for p in candidates if p.is_file()), None)
 
@@ -601,6 +611,11 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
             if bd_path and bd_path.is_file():
                 raw_bytes = bd_path.read_bytes()
                 filename = "Blu-ray_Disc.svg.png"
+        elif photo.image_path == SD_BADGE_TOKEN:
+            sd_path = get_sd_badge_path()
+            if sd_path and sd_path.is_file():
+                raw_bytes = sd_path.read_bytes()
+                filename = "sd-icon.png"
         elif photo.image_path.startswith("__COLLAGE__:"):
             paths = [p for p in photo.image_path[len("__COLLAGE__:") :].split("|") if p]
             raw_bytes = _make_collage_bytes(paths, out_size=1701)
@@ -821,6 +836,13 @@ def render_disc_print_png(cover: CoverConfig) -> bytes:
             if bd_path and bd_path.is_file():
                 try:
                     layer_src = Image.open(bd_path).convert("RGBA")
+                except Exception:
+                    layer_src = None
+        elif photo.image_path == SD_BADGE_TOKEN:
+            sd_path = get_sd_badge_path()
+            if sd_path and sd_path.is_file():
+                try:
+                    layer_src = Image.open(sd_path).convert("RGBA")
                 except Exception:
                     layer_src = None
         elif photo.image_path.startswith("__COLLAGE__:"):

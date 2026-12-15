@@ -30,9 +30,14 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const BD_BADGE_TOKEN = "__BD_BADGE__";
+export const SD_BADGE_TOKEN = "__SD_BADGE__";
 
 export function bdBadgeUrl(): string {
   return "/api/covers/assets/bd-badge";
+}
+
+export function sdBadgeUrl(): string {
+  return "/api/covers/assets/sd-badge";
 }
 
 export function artImageUrl(
@@ -202,16 +207,20 @@ export const api = {
   },
 
   saveCoverPngToCd: (cover: CoverConfig, planId?: string) =>
-    apiJson<{ saved_path: string | null; warning: string | null }>("/api/covers/save-png-to-cd", {
-      method: "POST",
-      body: JSON.stringify({ cover, plan_id: planId || null }),
-    }),
+    apiJson<{ saved_path: string | null; extra_saved_paths?: string[]; warning: string | null }>(
+      "/api/covers/save-png-to-cd",
+      {
+        method: "POST",
+        body: JSON.stringify({ cover, plan_id: planId || null }),
+      }
+    ),
 
-  exportDxp: (plan: BurnPlan, jobName?: string, saveToCdFolder?: boolean) =>
+  exportDxp: (plan: BurnPlan, jobName?: string, saveToCdFolder?: boolean, covers?: CoverConfig[]) =>
     apiJson<ExportResponse>("/api/export/dxp", {
       method: "POST",
       body: JSON.stringify({
         plan,
+        ...(covers && covers.length > 0 ? { covers } : {}),
         job_name: jobName || null,
         ...(saveToCdFolder !== undefined ? { save_to_cd_folder: saveToCdFolder } : {}),
       }),

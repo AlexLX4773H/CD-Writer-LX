@@ -9,11 +9,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app.config import resolve_non_destructive_cd_target_any
 from app.deps import AppContainer, get_container
 from app.models.cover import CoverConfig
-from app.models.library import LibraryIndex
 from app.models.planner import BurnPlan, PlannedDisc
+from app.services.cd_art_writer import (
+    resolve_disc_cd_target_dir,
+    try_write_disc_artwork_to_cd,
+    try_write_export_to_cd,
+)
 from app.services.dxp_generator import generate_plan_dxp_files, sanitize_windows_filename
 from app.services.etdx_generator import (
     build_default_cover_config,
@@ -22,8 +25,6 @@ from app.services.etdx_generator import (
 )
 
 router = APIRouter(prefix="/api/export", tags=["exports"])
-
-_KIND_PRIORITY = {"season": 0, "movie": 1, "ova": 2, "special": 3}
 
 
 class ExportedFileInfo(BaseModel):
@@ -44,6 +45,7 @@ class ExportResponse(BaseModel):
 
 class ExportDxpRequest(BaseModel):
     plan: BurnPlan
+    covers: list[CoverConfig] = Field(default_factory=list)
     job_name: str | None = None
     save_to_cd_folder: bool | None = None
 
@@ -53,61 +55,6 @@ class ExportEtdxRequest(BaseModel):
     covers: list[CoverConfig] = Field(default_factory=list)
     job_name: str | None = None
     save_to_cd_folder: bool | None = None
-
-
-def _resolve_disc_cd_target_dir(disc: PlannedDisc, library: LibraryIndex) -> Path | None:
-    """Pick the first anime on `disc` and return its first/lowest season directory."""
-    if not disc.segments:
-        return None
-    first_fid = disc.distinct_franchises[0] if disc.distinct_franchises else disc.segments[0].franchise_id
-    franchise = next((f for f in library.franchises if f.id == first_fid), None)
-    if franchise:
-        non_empty = [s for s in franchise.seasons if not s.is_empty] or list(franchise.seasons)
-        if non_empty:
-            lowest = min(
-                non_empty,
-                key=lambda s: (_KIND_PRIORITY.get(s.kind, 9), s.season_number, s.folder_name.lower()),
-            )
-            return Path(lowest.container_dir)
-
-    matching_segs = [s for s in disc.segments if s.franchise_id == first_fid] or list(disc.segments)
-    lowest_seg = min(
-        matching_segs,
-        key=lambda s: (_KIND_PRIORITY.get(s.kind, 9), s.season_number, s.season_folder_name.lower()),
-    )
-    return Path(lowest_seg.season_container_dir)
-
-
-def _try_write_export_to_cd(
-    container: AppContainer,
-    disc: PlannedDisc,
-    library: LibraryIndex,
-    filename: str,
-    content: bytes,
-    cd_written: list[str],
-    warnings: list[str],
-) -> None:
-    target_dir = _resolve_disc_cd_target_dir(disc, library)
-    if target_dir is None:
-        return
-    try:
-        target = resolve_non_destructive_cd_target_any(
-            container.get_allowed_anime_roots(),
-            target_dir,
-            filename,
-        )
-        if target is None:
-            warnings.append(
-                f"Skipped cd/ write for {filename}: '{target_dir}' is outside configured anime roots."
-            )
-            return
-        if not target.exists():
-            target.write_bytes(content)
-            cd_written.append(str(target))
-    except OSError as exc:
-        warnings.append(
-            f"Skipped cd/ write for {filename} (mount may be read-only :ro): {exc}"
-        )
 
 
 def _make_job_dir(export_root: Path, job_name: str | None) -> tuple[str, Path]:
@@ -136,6 +83,8 @@ def export_dxp_only(
         flatten_release_subfolders=settings.flatten_release_subfolders,
     )
     active_discs = [d for d in payload.plan.discs if d.segments]
+    cover_map = {c.disc_index: c for c in payload.covers}
+    written_art_keys: set[tuple[str, str]] = set()
 
     infos: list[ExportedFileInfo] = []
     cd_written: list[str] = []
@@ -143,7 +92,19 @@ def export_dxp_only(
     for disc, (fname, content) in zip(active_discs, dxp_files):
         (out_dir / fname).write_bytes(content)
         if save_cd:
-            _try_write_export_to_cd(container, disc, lib, fname, content, cd_written, warnings)
+            target_dir = resolve_disc_cd_target_dir(disc, lib)
+            if target_dir is not None:
+                try_write_export_to_cd(container, target_dir, fname, content, cd_written, warnings)
+                try_write_disc_artwork_to_cd(
+                    container=container,
+                    target_dir=target_dir,
+                    library=lib,
+                    disc=disc,
+                    cover=cover_map.get(disc.disc_index),
+                    cd_written=cd_written,
+                    warnings=warnings,
+                    written_keys=written_art_keys,
+                )
         infos.append(
             ExportedFileInfo(
                 filename=fname,
@@ -177,6 +138,7 @@ def export_etdx_only(
     cd_written: list[str] = []
     warnings: list[str] = []
     used_names: set[str] = set()
+    written_art_keys: set[tuple[str, str]] = set()
 
     for disc in payload.plan.discs:
         if not disc.segments:
@@ -189,7 +151,19 @@ def export_etdx_only(
         content = generate_etdx_bytes(cover)
         (out_dir / fname).write_bytes(content)
         if save_cd:
-            _try_write_export_to_cd(container, disc, lib, fname, content, cd_written, warnings)
+            target_dir = resolve_disc_cd_target_dir(disc, lib)
+            if target_dir is not None:
+                try_write_export_to_cd(container, target_dir, fname, content, cd_written, warnings)
+                try_write_disc_artwork_to_cd(
+                    container=container,
+                    target_dir=target_dir,
+                    library=lib,
+                    disc=disc,
+                    cover=cover,
+                    cd_written=cd_written,
+                    warnings=warnings,
+                    written_keys=written_art_keys,
+                )
         infos.append(
             ExportedFileInfo(
                 filename=fname,
@@ -228,7 +202,7 @@ def export_bundle(
 
     cover_map = {c.disc_index: c for c in payload.covers}
     total_discs = len(payload.plan.discs)
-    etdx_files: list[tuple[PlannedDisc, str, bytes]] = []
+    etdx_files: list[tuple[PlannedDisc, CoverConfig, str, bytes]] = []
     used_names: set[str] = set()
 
     for disc in active_discs:
@@ -237,18 +211,21 @@ def export_bundle(
         if fname in used_names:
             fname = f"{fname[:-5]}_disc{disc.disc_index}.etdx"
         used_names.add(fname)
-        etdx_files.append((disc, fname, generate_etdx_bytes(cover)))
+        etdx_files.append((disc, cover, fname, generate_etdx_bytes(cover)))
 
     infos: list[ExportedFileInfo] = []
     cd_written: list[str] = []
     warnings: list[str] = []
+    written_art_keys: set[tuple[str, str]] = set()
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for disc, (fname, content) in zip(active_discs, dxp_files):
             (out_dir / fname).write_bytes(content)
             zf.writestr(fname, content)
             if save_cd:
-                _try_write_export_to_cd(container, disc, lib, fname, content, cd_written, warnings)
+                target_dir = resolve_disc_cd_target_dir(disc, lib)
+                if target_dir is not None:
+                    try_write_export_to_cd(container, target_dir, fname, content, cd_written, warnings)
             infos.append(
                 ExportedFileInfo(
                     filename=fname,
@@ -257,11 +234,23 @@ def export_bundle(
                     download_url=f"/api/export/download/{job_id}/{fname}",
                 )
             )
-        for disc, fname, content in etdx_files:
+        for disc, cover, fname, content in etdx_files:
             (out_dir / fname).write_bytes(content)
             zf.writestr(fname, content)
             if save_cd:
-                _try_write_export_to_cd(container, disc, lib, fname, content, cd_written, warnings)
+                target_dir = resolve_disc_cd_target_dir(disc, lib)
+                if target_dir is not None:
+                    try_write_export_to_cd(container, target_dir, fname, content, cd_written, warnings)
+                    try_write_disc_artwork_to_cd(
+                        container=container,
+                        target_dir=target_dir,
+                        library=lib,
+                        disc=disc,
+                        cover=cover,
+                        cd_written=cd_written,
+                        warnings=warnings,
+                        written_keys=written_art_keys,
+                    )
             infos.append(
                 ExportedFileInfo(
                     filename=fname,

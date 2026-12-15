@@ -41,7 +41,7 @@ export function ExportModal({
     try {
       const res =
         mode === "dxp"
-          ? await api.exportDxp(plan, jobName, saveToCd)
+          ? await api.exportDxp(plan, jobName, saveToCd, coversList)
           : mode === "etdx"
           ? await api.exportEtdx(plan, coversList, jobName, saveToCd)
           : await api.exportBundle(plan, coversList, jobName, saveToCd);
@@ -94,9 +94,9 @@ export function ExportModal({
               className="mt-0.5"
             />
             <span>
-              <span className="font-semibold">Also copy exported files into anime `cd/` folder</span>
+              <span className="font-semibold">Also copy exported files + artwork into anime `cd/` folder</span>
               <span className="block text-[11px] text-[var(--ink-muted)] mt-0.5">
-                Writes additive-only into the first anime&apos;s first/lowest season `cd/` subfolder (requires `:rw` mount in Docker).
+                Writes `.dxp` / `.etdx` plus active poster (`.jpg`) &amp; logo (`.png`) additively into the first anime&apos;s first/lowest season `cd/` subfolder (requires `:rw` mount in Docker).
               </span>
             </span>
           </label>
