@@ -1,14 +1,17 @@
 services:
   cd-writer-lx:
-    build: .
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: cd-writer-lx
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "12131:8080"
     environment:
       - TZ=${TZ:-Asia/Kolkata}
       - ANIME_CONTAINER_ROOT=/media/anime
-      - WINDOWS_HOST_ROOT=${WINDOWS_HOST_ROOT:-V:\Anime}
+      - WINDOWS_HOST_ROOT=${WINDOWS_HOST_ROOT:-L:\Anime\Anime_1}
       - EXPORT_CONTAINER_ROOT=/exports
       - CONFIG_CONTAINER_ROOT=/config
       - FANART_TV_API_KEY=${FANART_TV_API_KEY:-}
@@ -17,6 +20,6 @@ services:
     volumes:
       # Hard Condition: Mount anime collection read-only by default.
       # Only change to :rw if enabling additive-only cd/ folder creation.
-      - ${ANIME_HOST_DIR:-./sample_anime}:/media/anime:ro
+      - ${ANIME_HOST_DIR:-L:/Anime/Anime_1}:/media/anime:ro
       - ${EXPORTS_HOST_DIR:-./exports}:/exports
       - ${CONFIG_HOST_DIR:-./config}:/config
