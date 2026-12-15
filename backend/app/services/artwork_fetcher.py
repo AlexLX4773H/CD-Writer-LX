@@ -9,13 +9,17 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import httpx
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from app.config import get_anime_container_root, get_config_container_root, resolve_non_destructive_cd_target
+from app.config import (
+    get_anime_container_root,
+    get_config_container_root,
+    resolve_non_destructive_cd_target_any,
+)
 from app.db.store import AppSettings, AppStore
 from app.models.library import AnimeFranchise, ArtworkInfo, ExternalIds, LibraryIndex
 from app.services.scanner import resolve_franchise_artwork
@@ -41,10 +45,12 @@ class ArtworkCandidate(BaseModel):
     likes: float = 0.0
     score: float = 0.0
     badge: str = ""
+    season_hint: int | None = None
 
 
 class ArtworkCandidatesResponse(BaseModel):
     franchise_id: str
+    season_id: str | None = None
     primary_title: str
     alternate_title: str | None = None
     resolved_ids: ExternalIds
@@ -91,10 +97,12 @@ class ArtworkFetcher:
         config_root: Path | None = None,
         anime_root: Path | None = None,
         client: httpx.AsyncClient | None = None,
+        anime_roots_provider: Callable[[], list[Path]] | None = None,
     ) -> None:
         self.store = store
         self.config_root = config_root or get_config_container_root()
         self.anime_root = anime_root or get_anime_container_root()
+        self._anime_roots_provider = anime_roots_provider
         self._injected_client = client
         self._fribb_by_anilist: dict[int, dict] | None = None
         self._fribb_by_mal: dict[int, dict] | None = None
@@ -268,7 +276,8 @@ class ArtworkFetcher:
         query_override: str | None = None,
         tvdb_override: int | None = None,
         tmdb_override: int | None = None,
-    ) -> tuple[ExternalIds, str | None, list[str]]:
+        season_id: str | None = None,
+    ) -> tuple[ExternalIds, str | None, str | None, list[str]]:
         notes: list[str] = []
         stored_ids = self.store.get_external_ids(franchise.id) or franchise.external_ids.model_copy()
         ids = ExternalIds(
@@ -277,11 +286,17 @@ class ArtworkFetcher:
             tvdb_id=tvdb_override if tvdb_override is not None else stored_ids.tvdb_id,
             tmdb_id=tmdb_override if tmdb_override is not None else stored_ids.tmdb_id,
         )
-        is_movie = all(s.kind == "movie" for s in franchise.seasons) if franchise.seasons else False
+        target_season = next((s for s in franchise.seasons if s.id == season_id), None) if season_id else None
+        is_movie = (
+            target_season.kind == "movie"
+            if target_season is not None
+            else (all(s.kind == "movie" for s in franchise.seasons) if franchise.seasons else False)
+        )
         anilist_poster: str | None = None
+        season_anilist_poster: str | None = None
 
-        async def _run(client: httpx.AsyncClient) -> tuple[ExternalIds, str | None]:
-            nonlocal anilist_poster
+        async def _run(client: httpx.AsyncClient) -> tuple[ExternalIds, str | None, str | None]:
+            nonlocal anilist_poster, season_anilist_poster
             search_primary = query_override or franchise.primary_title
             best_media, score = await self._search_anilist(client, search_primary)
             if (best_media is None or score < 0.80) and franchise.alternate_title and not query_override:
@@ -294,6 +309,18 @@ class ArtworkFetcher:
                 ids.mal_id = ids.mal_id or best_media.get("idMal")
                 cover_img = best_media.get("coverImage") or {}
                 anilist_poster = cover_img.get("extraLarge") or cover_img.get("large")
+
+            if target_season is not None and not query_override:
+                season_query: str | None = None
+                if target_season.kind == "season" and target_season.season_number > 1:
+                    season_query = f"{franchise.primary_title} Season {target_season.season_number}"
+                elif target_season.kind != "season":
+                    season_query = target_season.folder_name
+                if season_query:
+                    s_media, s_score = await self._search_anilist(client, season_query)
+                    if s_media and s_score >= 0.65:
+                        scov = s_media.get("coverImage") or {}
+                        season_anilist_poster = scov.get("extraLarge") or scov.get("large")
 
             # Step 2: Fribb offline ID map
             if (ids.tvdb_id is None or ids.tmdb_id is None) and (ids.anilist_id or ids.mal_id):
@@ -319,16 +346,16 @@ class ArtworkFetcher:
                 if ids.tvdb_id is None and tvdb_id is not None:
                     ids.tvdb_id = tvdb_id
 
-            return (ids, anilist_poster)
+            return (ids, anilist_poster, season_anilist_poster)
 
         if self._injected_client is not None:
-            ids, anilist_poster = await _run(self._injected_client)
+            ids, anilist_poster, season_anilist_poster = await _run(self._injected_client)
         else:
             async with self._get_client() as client:
-                ids, anilist_poster = await _run(client)
+                ids, anilist_poster, season_anilist_poster = await _run(client)
 
         self.store.save_external_ids(franchise.id, ids)
-        return (ids, anilist_poster, notes)
+        return (ids, anilist_poster, season_anilist_poster, notes)
 
     async def get_candidates(
         self,
@@ -337,11 +364,17 @@ class ArtworkFetcher:
         query_override: str | None = None,
         tvdb_override: int | None = None,
         tmdb_override: int | None = None,
+        season_id: str | None = None,
     ) -> ArtworkCandidatesResponse:
-        ids, anilist_poster, notes = await self.resolve_ids_and_anilist_art(
-            franchise, settings, query_override, tvdb_override, tmdb_override
+        ids, anilist_poster, season_anilist_poster, notes = await self.resolve_ids_and_anilist_art(
+            franchise, settings, query_override, tvdb_override, tmdb_override, season_id=season_id
         )
-        is_movie = all(s.kind == "movie" for s in franchise.seasons) if franchise.seasons else False
+        target_season = next((s for s in franchise.seasons if s.id == season_id), None) if season_id else None
+        is_movie = (
+            target_season.kind == "movie"
+            if target_season is not None
+            else (all(s.kind == "movie" for s in franchise.seasons) if franchise.seasons else False)
+        )
         posters: list[ArtworkCandidate] = []
         logos: list[ArtworkCandidate] = []
 
@@ -371,6 +404,14 @@ class ArtworkFetcher:
                                     lang = str(item.get("lang") or "")
                                     likes = float(item.get("likes") or 0)
                                     lang_boost = 100.0 if lang in ("en", "00", "") else 0.0
+                                    raw_season = str(item.get("season") or "").strip()
+                                    season_hint: int | None = int(raw_season) if raw_season.isdigit() else None
+                                    season_boost = 0.0
+                                    badge = "Fanart.tv"
+                                    if pkey == "seasonposter" and season_hint is not None:
+                                        badge = f"Fanart S{season_hint}"
+                                        if target_season and target_season.kind == "season" and season_hint == target_season.season_number:
+                                            season_boost = 250.0
                                     posters.append(
                                         ArtworkCandidate(
                                             id=f"fanart_p_{item.get('id', uuid.uuid4().hex[:6])}",
@@ -383,8 +424,9 @@ class ArtworkFetcher:
                                             width=1000,
                                             height=1426,
                                             likes=likes,
-                                            score=1000.0 + lang_boost + likes,
-                                            badge="Fanart.tv",
+                                            score=1000.0 + lang_boost + season_boost + likes,
+                                            badge=badge,
+                                            season_hint=season_hint,
                                         )
                                     )
                             logo_keys = [("hdmovielogo", 50.0), ("movielogo", 10.0)] if is_movie else [("hdtvlogo", 50.0), ("clearlogo", 10.0)]
@@ -484,11 +526,70 @@ class ArtworkFetcher:
                                     badge="TMDB",
                                 )
                             )
+                    # Optional TMDB season-specific posters when targeting a specific TV season
+                    if target_season is not None and target_season.kind == "season" and not is_movie:
+                        s_resp = await self._request_with_retry(
+                            client,
+                            "GET",
+                            f"{TMDB_BASE_URL}/tv/{ids.tmdb_id}/season/{target_season.season_number}/images",
+                            params={
+                                "api_key": settings.tmdb_api_key,
+                                "include_image_language": "en,ja,null",
+                            },
+                        )
+                        if s_resp.status_code == 200:
+                            s_data = s_resp.json()
+                            for item in s_data.get("posters") or []:
+                                fp = item.get("file_path")
+                                if not fp:
+                                    continue
+                                w = int(item.get("width") or 0)
+                                h = int(item.get("height") or 0)
+                                if w and h and h < w:
+                                    continue
+                                iso = item.get("iso_639_1")
+                                is_textless = iso is None
+                                vote = float(item.get("vote_average") or 0.0)
+                                score = 720.0 + (200.0 if is_textless else 80.0) + vote * 10.0 + (w / 1000.0)
+                                posters.append(
+                                    ArtworkCandidate(
+                                        id=f"tmdb_sp_{uuid.uuid4().hex[:8]}",
+                                        kind="poster",
+                                        provider="tmdb",
+                                        url=f"{TMDB_IMG_ORIGINAL}{fp}",
+                                        preview_url=f"{TMDB_IMG_THUMB}{fp}",
+                                        language=iso or "textless",
+                                        is_textless=is_textless,
+                                        width=w or None,
+                                        height=h or None,
+                                        likes=vote,
+                                        score=score,
+                                        badge=f"TMDB S{target_season.season_number}",
+                                        season_hint=target_season.season_number,
+                                    )
+                                )
                 except Exception:
                     notes.append("TMDB Images lookup failed.")
 
-            # 3. AniList zero-key poster fallback
-            if anilist_poster:
+            # 3. AniList zero-key poster fallback (+ season cover if targeted)
+            if season_anilist_poster and target_season is not None:
+                s_tag = f"S{target_season.season_number}" if target_season.kind == "season" else target_season.kind.upper()
+                posters.append(
+                    ArtworkCandidate(
+                        id=f"anilist_sp_{target_season.id}",
+                        kind="poster",
+                        provider="anilist",
+                        url=season_anilist_poster,
+                        preview_url=season_anilist_poster,
+                        language="ja",
+                        is_textless=False,
+                        likes=0.0,
+                        score=320.0,
+                        badge=f"AniList {s_tag}",
+                        season_hint=target_season.season_number,
+                    )
+                )
+            if anilist_poster and anilist_poster != season_anilist_poster:
                 posters.append(
                     ArtworkCandidate(
                         id=f"anilist_p_{ids.anilist_id or '0'}",
@@ -515,6 +616,7 @@ class ArtworkFetcher:
 
         return ArtworkCandidatesResponse(
             franchise_id=franchise.id,
+            season_id=season_id,
             primary_title=franchise.primary_title,
             alternate_title=franchise.alternate_title,
             resolved_ids=ids,
@@ -530,16 +632,37 @@ class ArtworkFetcher:
         poster_url: str | None = None,
         logo_url: str | None = None,
         provider: str = "fanart",
+        season_id: str | None = None,
+        poster_urls: list[str] | None = None,
+        logo_urls: list[str] | None = None,
     ) -> tuple[ArtworkInfo, list[str]]:
         """
-        Download selected poster/logo into `/config/artwork/<franchise_id>/`.
+        Download one or more selected posters/logos into `/config/artwork/<franchise_id>/`
+        (or `/seasons/<season_id>/` when `season_id` is targeted).
         If `settings.save_fetched_art_to_cd_folder` is True, additively writes ONLY
         new non-existing files inside `<season_dir>/cd/` (never overwriting or deleting anything).
         """
         warnings: list[str] = []
-        art_dir = self.config_root / "artwork" / franchise.id
+        target_season = (
+            next((s for s in franchise.seasons if s.id == season_id), None)
+            if season_id
+            else (franchise.seasons[0] if franchise.seasons else None)
+        )
+        art_dir = (
+            (self.config_root / "artwork" / franchise.id / "seasons" / season_id)
+            if season_id
+            else (self.config_root / "artwork" / franchise.id)
+        )
         art_dir.mkdir(parents=True, exist_ok=True)
         slug = _slugify(franchise.primary_title)
+        if target_season and season_id:
+            if target_season.kind == "season" and target_season.season_number > 1:
+                slug = f"{slug}-s{target_season.season_number}"
+            elif target_season.kind != "season":
+                slug = f"{slug}-{target_season.kind}"
+
+        all_poster_urls = list(dict.fromkeys([u for u in ([poster_url] + list(poster_urls or [])) if u]))
+        all_logo_urls = list(dict.fromkeys([u for u in ([logo_url] + list(logo_urls or [])) if u]))
 
         async def _fetch_bytes(client: httpx.AsyncClient, url: str) -> bytes:
             resp = await self._request_with_retry(client, "GET", url)
@@ -547,29 +670,35 @@ class ArtworkFetcher:
             return resp.content
 
         async def _run(client: httpx.AsyncClient) -> None:
-            if poster_url:
-                raw_bg = await _fetch_bytes(client, poster_url)
+            for idx, p_url in enumerate(all_poster_urls):
+                raw_bg = await _fetch_bytes(client, p_url)
+                out_name = "poster.jpg" if idx == 0 else f"poster_{idx + 1}.jpg"
+                out_path = art_dir / out_name
                 with Image.open(io.BytesIO(raw_bg)) as img:
                     rgb = img.convert("RGB")
-                    rgb.save(art_dir / "poster.jpg", format="JPEG", quality=92)
-                if settings.save_fetched_art_to_cd_folder and franchise.seasons:
+                    rgb.save(out_path, format="JPEG", quality=92)
+                if settings.save_fetched_art_to_cd_folder and target_season:
+                    cd_name = f"{slug}.jpg" if idx == 0 else f"{slug}_{idx + 1}.jpg"
                     self._try_additive_cd_write(
-                        Path(franchise.seasons[0].container_dir),
-                        f"{slug}.jpg",
-                        (art_dir / "poster.jpg").read_bytes(),
+                        Path(target_season.container_dir),
+                        cd_name,
+                        out_path.read_bytes(),
                         warnings,
                     )
 
-            if logo_url:
-                raw_logo = await _fetch_bytes(client, logo_url)
+            for idx, l_url in enumerate(all_logo_urls):
+                raw_logo = await _fetch_bytes(client, l_url)
+                out_name = "logo.png" if idx == 0 else f"logo_{idx + 1}.png"
+                out_path = art_dir / out_name
                 with Image.open(io.BytesIO(raw_logo)) as img:
                     rgba = img.convert("RGBA")
-                    rgba.save(art_dir / "logo.png", format="PNG")
-                if settings.save_fetched_art_to_cd_folder and franchise.seasons:
+                    rgba.save(out_path, format="PNG")
+                if settings.save_fetched_art_to_cd_folder and target_season:
+                    cd_name = f"{slug}.png" if idx == 0 else f"{slug}_{idx + 1}.png"
                     self._try_additive_cd_write(
-                        Path(franchise.seasons[0].container_dir),
-                        f"{slug}.png",
-                        (art_dir / "logo.png").read_bytes(),
+                        Path(target_season.container_dir),
+                        cd_name,
+                        out_path.read_bytes(),
                         warnings,
                     )
 
@@ -581,15 +710,24 @@ class ArtworkFetcher:
 
         meta = {
             "provider": provider,
-            "poster_url": poster_url,
-            "logo_url": logo_url,
+            "season_id": season_id,
+            "poster_url": all_poster_urls[0] if all_poster_urls else None,
+            "poster_urls": all_poster_urls,
+            "logo_url": all_logo_urls[0] if all_logo_urls else None,
+            "logo_urls": all_logo_urls,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         (art_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-        local_bg = franchise.seasons[0].artwork.background_jpg if franchise.seasons and franchise.seasons[0].artwork.source == "local_cd" else None
-        local_logo = franchise.seasons[0].artwork.logo_png if franchise.seasons and franchise.seasons[0].artwork.source == "local_cd" else None
-        info = resolve_franchise_artwork(franchise.id, local_bg, local_logo, self.config_root)
+        local_bg = target_season.artwork.background_jpg if target_season and target_season.artwork.source == "local_cd" else None
+        local_logo = target_season.artwork.logo_png if target_season and target_season.artwork.source == "local_cd" else None
+        info = resolve_franchise_artwork(
+            franchise.id,
+            local_bg,
+            local_logo,
+            self.config_root,
+            season_id=season_id,
+        )
         return (info, warnings)
 
     def _try_additive_cd_write(
@@ -600,7 +738,12 @@ class ArtworkFetcher:
         warnings: list[str],
     ) -> None:
         try:
-            target = resolve_non_destructive_cd_target(self.anime_root, season_dir, desired_filename)
+            allowed_roots = (
+                self._anime_roots_provider()
+                if self._anime_roots_provider is not None
+                else [self.anime_root]
+            )
+            target = resolve_non_destructive_cd_target_any(allowed_roots, season_dir, desired_filename)
             if target is not None and not target.exists():
                 target.write_bytes(payload)
         except OSError as exc:
@@ -608,26 +751,40 @@ class ArtworkFetcher:
 
     def start_bulk_fetch(self, library: LibraryIndex, settings: AppSettings) -> str:
         job_id = f"artjob_{uuid.uuid4().hex[:8]}"
-        targets = [f for f in library.franchises if not (f.has_poster and f.has_logo)]
-        status = BulkFetchStatus(job_id=job_id, status="running", total=len(targets))
+        tasks: list[tuple[AnimeFranchise, str | None]] = []
+        for f in library.franchises:
+            if not (f.has_poster and f.has_logo):
+                tasks.append((f, None))
+            if settings.per_season_artwork and len(f.seasons) > 1:
+                for s in f.seasons:
+                    if s.is_empty:
+                        continue
+                    if s.artwork.inherited or not s.artwork.background_jpg:
+                        tasks.append((f, s.id))
+        status = BulkFetchStatus(job_id=job_id, status="running", total=len(tasks))
         self.bulk_jobs[job_id] = status
-        asyncio.create_task(self._run_bulk_job(job_id, targets, settings))
+        asyncio.create_task(self._run_bulk_job(job_id, tasks, settings))
         return job_id
 
     async def _run_bulk_job(
         self,
         job_id: str,
-        targets: list[AnimeFranchise],
+        targets: list[tuple[AnimeFranchise, str | None]],
         settings: AppSettings,
     ) -> None:
         job = self.bulk_jobs[job_id]
         try:
-            for franchise in targets:
-                job.current_anime = franchise.primary_title
+            for franchise, season_id in targets:
+                season_obj = next((s for s in franchise.seasons if s.id == season_id), None) if season_id else None
+                job.current_anime = season_obj.folder_name if season_obj else franchise.primary_title
                 try:
-                    cands = await self.get_candidates(franchise, settings)
-                    best_poster = cands.posters[0] if (not franchise.has_poster and cands.posters) else None
-                    best_logo = cands.logos[0] if (not franchise.has_logo and cands.logos) else None
+                    cands = await self.get_candidates(franchise, settings, season_id=season_id)
+                    if season_id and season_obj:
+                        best_poster = cands.posters[0] if cands.posters else None
+                        best_logo = cands.logos[0] if (not season_obj.artwork.logo_png and cands.logos) else None
+                    else:
+                        best_poster = cands.posters[0] if (not franchise.has_poster and cands.posters) else None
+                        best_logo = cands.logos[0] if (not franchise.has_logo and cands.logos) else None
                     if best_poster or best_logo:
                         provider = (best_logo or best_poster).provider  # type: ignore[union-attr]
                         await self.download_and_save_artwork(
@@ -636,14 +793,15 @@ class ArtworkFetcher:
                             poster_url=best_poster.url if best_poster else None,
                             logo_url=best_logo.url if best_logo else None,
                             provider=provider,
+                            season_id=season_id,
                         )
                         job.succeeded += 1
                     else:
                         job.failed += 1
-                        job.errors.append(f"No matching artwork found for {franchise.primary_title}")
+                        job.errors.append(f"No matching artwork found for {job.current_anime}")
                 except Exception as exc:
                     job.failed += 1
-                    job.errors.append(f"{franchise.primary_title}: {exc}")
+                    job.errors.append(f"{job.current_anime}: {exc}")
                 finally:
                     job.completed += 1
                 await asyncio.sleep(0.35)

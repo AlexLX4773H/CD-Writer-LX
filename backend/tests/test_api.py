@@ -113,3 +113,186 @@ def test_full_api_flow_scan_plan_cover_export(tmp_path: Path):
     r_root = client.get("/")
     assert r_root.status_code == 200
     assert "CD Writer LX" in r_root.text
+
+    # 9. Recommend content for selected discs
+    r_rec = client.post(
+        "/api/plan/recommend-content",
+        json={"discs": ["CD"], "selected_season_ids": [], "allow_partial_franchise_seasons": False},
+    )
+    assert r_rec.status_code == 200
+    recs = r_rec.json()
+    assert len(recs) >= 1
+    assert season_id in recs[0]["selected_season_ids"]
+
+    # 10. Multi-root settings update & rescan
+    anime_root_2 = tmp_path / "anime_2"
+    b2 = anime_root_2 / "Frieren"
+    b2.mkdir(parents=True)
+    (b2 / "Frieren - 01.mkv").write_bytes(b"3" * 400_000)
+
+    r_roots = client.put(
+        "/api/settings",
+        json={
+            "anime_roots": [
+                {
+                    "id": "root_1",
+                    "label": "Drive L",
+                    "container_path": str(anime_root),
+                    "windows_host_root": r"L:\Anime\Anime_1",
+                    "enabled": True,
+                },
+                {
+                    "id": "root_2",
+                    "label": "Drive D",
+                    "container_path": str(anime_root_2),
+                    "windows_host_root": r"D:\MoreAnime",
+                    "enabled": True,
+                },
+            ]
+        },
+    )
+    assert r_roots.status_code == 200
+    assert len(r_roots.json()["anime_roots"]) == 2
+
+    r_rescan = client.post("/api/library/scan")
+    assert r_rescan.status_code == 200
+    assert r_rescan.json()["total_franchises"] == 2
+
+    # 11. Render 120x120mm Print PNG
+    r_png = client.post("/api/covers/render-png", json=cover)
+    assert r_png.status_code == 200
+    assert r_png.headers["content-type"] == "image/png"
+    assert r_png.content.startswith(b"\x89PNG")
+
+
+def test_export_to_cd_writes_into_first_anime_lowest_season_additively(tmp_path: Path):
+    anime_root = tmp_path / "anime"
+    cfg_root = tmp_path / "config"
+    exp_root = tmp_path / "exports"
+
+    s1 = anime_root / "Dandadan"
+    s1.mkdir(parents=True)
+    (s1 / "Dandadan - 01.mkv").write_bytes(b"1" * 100_000)
+
+    s2 = anime_root / "Dandadan Season 2"
+    s2.mkdir(parents=True)
+    (s2 / "Dandadan S2 - 01.mkv").write_bytes(b"2" * 200_000)
+
+    fr2 = anime_root / "Frieren"
+    fr2.mkdir(parents=True)
+    (fr2 / "Frieren - 01.mkv").write_bytes(b"3" * 200_000)
+
+    container = AppContainer(anime_root=anime_root, config_root=cfg_root, export_root=exp_root)
+    client = TestClient(create_app(container=container))
+
+    lib = client.get("/api/library").json()
+    dandadan = next(f for f in lib["franchises"] if f["primary_title"] == "Dandadan")
+    frieren = next(f for f in lib["franchises"] if f["primary_title"] == "Frieren")
+    dandadan_s2_id = next(s["id"] for s in dandadan["seasons"] if s["season_number"] == 2)
+    frieren_s1_id = frieren["seasons"][0]["id"]
+
+    plan = client.post(
+        "/api/plan/compute",
+        json={"selected_season_ids": [dandadan_s2_id, frieren_s1_id], "discs": ["DVD"]},
+    ).json()
+    cover = client.post("/api/covers/default", json={"disc": plan["discs"][0]}).json()
+
+    # Exporting with save_to_cd_folder=True must land in first anime's lowest season cd/ (Dandadan S1)
+    r_exp1 = client.post(
+        "/api/export/bundle",
+        json={"plan": plan, "covers": [cover], "job_name": "mix_disc", "save_to_cd_folder": True},
+    )
+    assert r_exp1.status_code == 200
+    body1 = r_exp1.json()
+    assert body1["warnings"] == []
+    assert len(body1["cd_written_paths"]) == 2
+    cd_dir = s1 / "cd"
+    assert cd_dir.is_dir()
+    first_dxp = next(Path(p) for p in body1["cd_written_paths"] if p.endswith(".dxp"))
+    assert first_dxp.parent == cd_dir
+    original_dxp_bytes = first_dxp.read_bytes()
+
+    # Second export must never overwrite existing files in cd/
+    r_exp2 = client.post(
+        "/api/export/bundle",
+        json={"plan": plan, "covers": [cover], "job_name": "mix_disc", "save_to_cd_folder": True},
+    )
+    assert r_exp2.status_code == 200
+    body2 = r_exp2.json()
+    assert len(body2["cd_written_paths"]) == 2
+    assert set(body2["cd_written_paths"]).isdisjoint(set(body1["cd_written_paths"]))
+    assert first_dxp.read_bytes() == original_dxp_bytes
+
+    # Print PNG export to cd/ also writes additively into Dandadan/cd/
+    r_png1 = client.post("/api/covers/save-png-to-cd", json={"cover": cover, "plan_id": plan["plan_id"]})
+    assert r_png1.status_code == 200
+    png_body1 = r_png1.json()
+    assert png_body1["warning"] is None
+    png1_path = Path(png_body1["saved_path"])
+    assert png1_path.parent == cd_dir
+    assert png1_path.read_bytes().startswith(b"\x89PNG")
+
+    r_png2 = client.post("/api/covers/save-png-to-cd", json={"cover": cover, "plan_id": plan["plan_id"]})
+    assert r_png2.status_code == 200
+    png2_path = Path(r_png2.json()["saved_path"])
+    assert png2_path != png1_path
+    assert png1_path.exists() and png2_path.exists()
+
+
+def test_bd_asset_and_per_disc_reset_and_uncensored_cover(tmp_path: Path):
+    anime_root = tmp_path / "anime"
+    cfg_root = tmp_path / "config"
+    exp_root = tmp_path / "exports"
+
+    u_dir = anime_root / "Test Show U"
+    u_dir.mkdir(parents=True)
+    (u_dir / "Test Show - 01.mkv").write_bytes(b"u" * 100_000)
+
+    container = AppContainer(anime_root=anime_root, config_root=cfg_root, export_root=exp_root)
+    client = TestClient(create_app(container=container))
+
+    # BD badge asset endpoint
+    r_bd = client.get("/api/covers/assets/bd-badge")
+    assert r_bd.status_code == 200
+    assert r_bd.headers["content-type"] == "image/png"
+    assert r_bd.content.startswith(b"\x89PNG")
+
+    lib = client.get("/api/library").json()
+    fr = lib["franchises"][0]
+    assert fr["is_uncensored"] is True
+    sid = fr["seasons"][0]["id"]
+
+    plan = client.post(
+        "/api/plan/compute",
+        json={"selected_season_ids": [sid], "discs": ["BD"]},
+    ).json()
+    assert plan["discs"][0]["has_uncensored"] is True
+
+    default_cov = client.post(
+        "/api/covers/default",
+        json={"disc": plan["discs"][0], "plan_id": plan["plan_id"]},
+    ).json()
+    assert any(p["slot_id"] == "bd_badge" for p in default_cov["photos"])
+    assert any(m["layer_id"] == "uncensored_u" for m in default_cov["messages"])
+
+    # Modify & save override, then reset per disc back to defaults
+    modified = dict(default_cov)
+    modified["messages"] = [m for m in default_cov["messages"] if m["layer_id"] != "uncensored_u"]
+    r_put = client.put(f"/api/covers/{plan['plan_id']}/1", json=modified)
+    assert r_put.status_code == 200
+
+    saved_cov = client.post(
+        "/api/covers/default",
+        json={"disc": plan["discs"][0], "plan_id": plan["plan_id"]},
+    ).json()
+    assert not any(m["layer_id"] == "uncensored_u" for m in saved_cov["messages"])
+
+    reset_cov = client.post(
+        "/api/covers/default",
+        json={"disc": plan["discs"][0], "plan_id": plan["plan_id"], "reset": True},
+    ).json()
+    assert any(m["layer_id"] == "uncensored_u" for m in reset_cov["messages"])
+
+    r_del = client.delete(f"/api/covers/{plan['plan_id']}/1")
+    assert r_del.status_code == 200
+    assert r_del.json()["reset"] is True

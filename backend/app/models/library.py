@@ -26,6 +26,9 @@ class ArtworkInfo(BaseModel):
     inherited: bool = False
     bg_dimensions: tuple[int, int] | None = None
     logo_dimensions: tuple[int, int] | None = None
+    saved_posters: list[str] = Field(default_factory=list)
+    saved_logos: list[str] = Field(default_factory=list)
+    scope: Literal["franchise", "season", "local_cd", "none"] = "none"
 
 
 class EpisodeItem(BaseModel):
@@ -42,10 +45,22 @@ class EpisodeItem(BaseModel):
     parse_confidence: Literal["high", "medium", "low"] = "high"
 
 
+class AnimeRootMapping(BaseModel):
+    id: str
+    label: str
+    container_path: str
+    windows_host_root: str
+    enabled: bool = True
+
+
 class SeasonEntry(BaseModel):
     id: str
     franchise_id: str
     bucket: str
+    root_id: str = "default"
+    root_label: str = "Primary"
+    source_container_root: str = ""
+    source_windows_root: str = ""
     folder_name: str
     relative_dir: str
     container_dir: str
@@ -61,6 +76,7 @@ class SeasonEntry(BaseModel):
     is_empty: bool = False
     has_missing_episodes: bool = False
     missing_episode_numbers: list[int] = Field(default_factory=list)
+    is_uncensored: bool = False
 
 
 class AnimeFranchise(BaseModel):
@@ -74,11 +90,13 @@ class AnimeFranchise(BaseModel):
     total_episodes: int = 0
     has_poster: bool = False
     has_logo: bool = False
+    is_uncensored: bool = False
 
 
 class LibraryIndex(BaseModel):
     scanned_at: str
     container_root: str
+    roots: list[AnimeRootMapping] = Field(default_factory=list)
     franchises: list[AnimeFranchise] = Field(default_factory=list)
     total_size_bytes: int = 0
     total_franchises: int = 0

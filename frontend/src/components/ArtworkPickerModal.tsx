@@ -1,45 +1,57 @@
 import { useEffect, useState } from "react";
-import { Check, Loader2, Search, X } from "lucide-react";
+import { Check, Layers, Loader2, Search, X } from "lucide-react";
 import { api } from "../api/client";
 import type { AnimeFranchise, ArtworkCandidate, ArtworkCandidatesResponse } from "../types";
 
 interface ArtworkPickerModalProps {
   franchise: AnimeFranchise | null;
+  initialSeasonId?: string;
+  defaultMultiSelect?: boolean;
   onClose: () => void;
   onSaved: () => void;
 }
 
-export function ArtworkPickerModal({ franchise, onClose, onSaved }: ArtworkPickerModalProps) {
+export function ArtworkPickerModal({
+  franchise,
+  initialSeasonId,
+  defaultMultiSelect = false,
+  onClose,
+  onSaved,
+}: ArtworkPickerModalProps) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<ArtworkCandidatesResponse | null>(null);
 
+  const [targetSeasonId, setTargetSeasonId] = useState<string>("");
+  const [multiSelect, setMultiSelect] = useState<boolean>(defaultMultiSelect);
+
   const [queryOverride, setQueryOverride] = useState("");
   const [tvdbOverride, setTvdbOverride] = useState("");
   const [tmdbOverride, setTmdbOverride] = useState("");
 
-  const [selectedPoster, setSelectedPoster] = useState<ArtworkCandidate | null>(null);
-  const [selectedLogo, setSelectedLogo] = useState<ArtworkCandidate | null>(null);
+  const [selectedPosters, setSelectedPosters] = useState<ArtworkCandidate[]>([]);
+  const [selectedLogos, setSelectedLogos] = useState<ArtworkCandidate[]>([]);
 
-  const fetchCandidates = async (useOverrides = false) => {
+  const fetchCandidates = async (useOverrides = false, seasonOverride?: string) => {
     if (!franchise) return;
+    const activeSeason = seasonOverride !== undefined ? seasonOverride : targetSeasonId;
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getArtworkCandidates(
-        franchise.id,
-        useOverrides
+      const res = await api.getArtworkCandidates(franchise.id, {
+        ...(useOverrides
           ? {
               query: queryOverride.trim() || undefined,
               tvdbId: tvdbOverride.trim() || undefined,
               tmdbId: tmdbOverride.trim() || undefined,
             }
-          : undefined
-      );
+          : {}),
+        seasonId: activeSeason || undefined,
+      });
       setData(res);
-      setSelectedPoster(res.posters[0] ?? null);
-      setSelectedLogo(res.logos[0] ?? null);
+      setSelectedPosters(res.posters[0] ? [res.posters[0]] : []);
+      setSelectedLogos(res.logos[0] ? [res.logos[0]] : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to fetch candidates");
     } finally {
@@ -49,24 +61,50 @@ export function ArtworkPickerModal({ franchise, onClose, onSaved }: ArtworkPicke
 
   useEffect(() => {
     if (franchise) {
+      const sId = initialSeasonId ?? "";
+      setTargetSeasonId(sId);
+      setMultiSelect(defaultMultiSelect);
       setQueryOverride(franchise.primary_title);
       setTvdbOverride(franchise.external_ids.tvdb_id ? String(franchise.external_ids.tvdb_id) : "");
       setTmdbOverride(franchise.external_ids.tmdb_id ? String(franchise.external_ids.tmdb_id) : "");
-      void fetchCandidates(false);
+      void fetchCandidates(false, sId);
     }
-  }, [franchise?.id]);
+  }, [franchise?.id, initialSeasonId, defaultMultiSelect]);
 
   if (!franchise) return null;
 
+  const togglePoster = (cand: ArtworkCandidate) => {
+    setSelectedPosters((prev) => {
+      const exists = prev.some((p) => p.id === cand.id);
+      if (!multiSelect) {
+        return exists ? [] : [cand];
+      }
+      return exists ? prev.filter((p) => p.id !== cand.id) : [...prev, cand];
+    });
+  };
+
+  const toggleLogo = (cand: ArtworkCandidate) => {
+    setSelectedLogos((prev) => {
+      const exists = prev.some((l) => l.id === cand.id);
+      if (!multiSelect) {
+        return exists ? [] : [cand];
+      }
+      return exists ? prev.filter((l) => l.id !== cand.id) : [...prev, cand];
+    });
+  };
+
   const handleSave = async () => {
-    if (!selectedPoster && !selectedLogo) return;
+    if (selectedPosters.length === 0 && selectedLogos.length === 0) return;
     setSaving(true);
     setError(null);
     try {
       await api.selectArtwork(franchise.id, {
-        poster_url: selectedPoster?.url,
-        logo_url: selectedLogo?.url,
-        provider: selectedLogo?.provider ?? selectedPoster?.provider ?? "fanart",
+        poster_url: selectedPosters[0]?.url,
+        logo_url: selectedLogos[0]?.url,
+        poster_urls: selectedPosters.map((p) => p.url),
+        logo_urls: selectedLogos.map((l) => l.url),
+        season_id: targetSeasonId || undefined,
+        provider: selectedLogos[0]?.provider ?? selectedPosters[0]?.provider ?? "fanart",
       });
       onSaved();
       onClose();
@@ -77,114 +115,205 @@ export function ArtworkPickerModal({ franchise, onClose, onSaved }: ArtworkPicke
     }
   };
 
+  const totalSelectedCount = selectedPosters.length + selectedLogos.length;
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]">
+      <div className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--bg-panel)] shadow-2xl">
         {/* Header */}
-        <div className="flex items-start justify-between border-b border-slate-800 px-5 py-3.5">
+        <div className="flex items-start justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-card)] px-5 py-3.5">
           <div>
-            <h2 className="text-base font-semibold text-slate-100">{franchise.primary_title}</h2>
-            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+            <h2 className="text-base font-bold text-[var(--ink-primary)]">{franchise.primary_title}</h2>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
               {franchise.alternate_title && <span>{franchise.alternate_title}</span>}
               {data && (
-                <span className="font-mono text-[11px] text-indigo-300">
+                <span className="font-mono text-[11px] font-medium text-[var(--bd-ink)]">
                   AniList:{data.resolved_ids.anilist_id ?? "—"} · TVDB:{data.resolved_ids.tvdb_id ?? "—"} · TMDB:{data.resolved_ids.tmdb_id ?? "—"}
                 </span>
               )}
             </div>
           </div>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-200">
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+            aria-label="Close artwork picker"
+          >
             <X className="h-5 w-5" />
           </button>
         </div>
 
+        {/* Optional Season Target & Multi-Save Controls */}
+        <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-2 flex flex-wrap items-center justify-between gap-2">
+          {franchise.seasons.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--ink-secondary)] mr-1">
+                <Layers className="h-3 w-3" /> Save Target:
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setTargetSeasonId("");
+                  void fetchCandidates(false, "");
+                }}
+                className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+                  targetSeasonId === ""
+                    ? "bg-[var(--bd-accent)] border-[var(--bd-accent)] text-white"
+                    : "bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                Franchise Default
+              </button>
+              {franchise.seasons.map((s) => {
+                const sLabel =
+                  s.kind === "season"
+                    ? `Season ${s.season_number}`
+                    : s.special_subtitle || s.kind.toUpperCase();
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => {
+                      setTargetSeasonId(s.id);
+                      void fetchCandidates(false, s.id);
+                    }}
+                    className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+                      targetSeasonId === s.id
+                        ? "bg-[var(--dvd-accent)] border-[var(--dvd-accent)] text-white"
+                        : "bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    {sLabel}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="text-[11px] text-[var(--ink-muted)]">Single-season anime artwork</span>
+          )}
+
+          <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-primary)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={multiSelect}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setMultiSelect(next);
+                if (!next) {
+                  setSelectedPosters((p) => (p[0] ? [p[0]] : []));
+                  setSelectedLogos((l) => (l[0] ? [l[0]] : []));
+                }
+              }}
+            />
+            Save multiple posters / title PNGs
+          </label>
+        </div>
+
         {/* Manual Search / ID Override Bar */}
-        <div className="border-b border-slate-800 bg-slate-950/60 px-5 py-2.5 flex flex-wrap items-center gap-2">
+        <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-5 py-2.5 flex flex-wrap items-center gap-2">
           <input
             type="text"
             value={queryOverride}
             onChange={(e) => setQueryOverride(e.target.value)}
             placeholder="Custom title search..."
-            className="flex-1 min-w-[180px] rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-100"
+            className="flex-1 min-w-[180px] rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-xs text-[var(--ink-primary)]"
           />
           <input
             type="text"
             value={tvdbOverride}
             onChange={(e) => setTvdbOverride(e.target.value)}
             placeholder="TVDB ID"
-            className="w-28 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-100"
+            className="w-28 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-xs text-[var(--ink-primary)]"
           />
           <input
             type="text"
             value={tmdbOverride}
             onChange={(e) => setTmdbOverride(e.target.value)}
             placeholder="TMDB ID"
-            className="w-28 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-100"
+            className="w-28 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-xs text-[var(--ink-primary)]"
           />
           <button
             type="button"
             onClick={() => fetchCandidates(true)}
             disabled={loading}
-            className="inline-flex items-center gap-1 rounded-md bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-3 py-1 text-xs font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
           >
             <Search className="h-3.5 w-3.5" /> Re-Search
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+        <div className="flex-1 overflow-y-auto p-5 space-y-5 bg-[var(--bg-panel)]">
           {loading ? (
-            <div className="flex items-center justify-center py-16 text-sm text-slate-400 gap-2">
-              <Loader2 className="h-5 w-5 animate-spin text-indigo-400" />
+            <div className="flex items-center justify-center py-16 text-sm text-[var(--ink-secondary)] gap-2">
+              <Loader2 className="h-5 w-5 animate-spin text-[var(--dvd-accent)]" />
               Resolving AniList / Fribb / Fanart.tv / TMDB candidates...
             </div>
           ) : (
             <>
               {error && (
-                <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-300">
+                <div
+                  className="rounded-md border px-3 py-2 text-xs"
+                  style={{
+                    backgroundColor: "var(--err-bg)",
+                    borderColor: "var(--err-border)",
+                    color: "var(--err-ink)",
+                  }}
+                >
                   {error}
                 </div>
               )}
 
               {data?.notes.map((n, i) => (
-                <div key={i} className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                <div
+                  key={i}
+                  className="rounded-md border px-3 py-2 text-xs"
+                  style={{
+                    backgroundColor: "var(--warn-bg)",
+                    borderColor: "var(--warn-border)",
+                    color: "var(--warn-ink)",
+                  }}
+                >
                   {n}
                 </div>
               ))}
 
               {/* Posters */}
               <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--ink-secondary)] mb-2 tabular-nums">
                   Posters (.jpg) — {data?.posters.length ?? 0} found
+                  {selectedPosters.length > 0 ? ` · ${selectedPosters.length} selected` : ""}
                 </h3>
                 <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
                   {(data?.posters ?? []).map((p) => {
-                    const active = selectedPoster?.id === p.id;
+                    const selIdx = selectedPosters.findIndex((item) => item.id === p.id);
+                    const active = selIdx !== -1;
                     return (
                       <button
                         key={p.id}
                         type="button"
-                        onClick={() => setSelectedPoster(active ? null : p)}
-                        className={`group relative overflow-hidden rounded-lg border text-left transition ${
+                        onClick={() => togglePoster(p)}
+                        className={`group relative overflow-hidden rounded-md border text-left transition ${
                           active
-                            ? "border-indigo-400 ring-2 ring-indigo-500/50"
-                            : "border-slate-800 hover:border-slate-600"
+                            ? "border-[var(--dvd-accent)] ring-2 ring-[var(--dvd-accent)]/40"
+                            : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
                         }`}
                       >
                         <img
                           src={p.preview_url}
                           alt="Poster candidate"
-                          className="aspect-[2/3] w-full object-cover bg-slate-950"
+                          className="aspect-[2/3] w-full object-cover bg-[var(--bg-subtle)]"
                         />
-                        <div className="p-1.5 text-[10px] bg-slate-950/90 flex items-center justify-between">
-                          <span className="font-medium text-indigo-300">{p.badge}</span>
-                          <span className="text-slate-400">
+                        <div className="p-1.5 text-[10px] bg-[var(--bg-card)] border-t border-[var(--border-hairline)] flex items-center justify-between gap-1 tabular-nums">
+                          <span className="font-semibold text-[var(--dvd-ink)] truncate">{p.badge}</span>
+                          <span className="text-[var(--ink-muted)] shrink-0">
                             {p.width && p.height ? `${p.width}×${p.height}` : p.language}
                           </span>
                         </div>
                         {active && (
-                          <span className="absolute top-1.5 right-1.5 rounded-full bg-indigo-600 p-1 text-white">
+                          <span className="absolute top-1.5 right-1.5 rounded-full bg-[var(--dvd-accent)] px-1.5 py-0.5 text-[10px] font-bold text-white flex items-center gap-0.5">
                             <Check className="h-3 w-3" />
+                            {multiSelect ? selIdx + 1 : ""}
                           </span>
                         )}
                       </button>
@@ -195,26 +324,28 @@ export function ArtworkPickerModal({ franchise, onClose, onSaved }: ArtworkPicke
 
               {/* ClearLogos */}
               <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--ink-secondary)] mb-2 tabular-nums">
                   Transparent ClearLogos (.png) — {data?.logos.length ?? 0} found
+                  {selectedLogos.length > 0 ? ` · ${selectedLogos.length} selected` : ""}
                 </h3>
                 {(data?.logos.length ?? 0) === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    No transparent PNG logos returned (add a Fanart.tv or TMDB API key in Settings, or upload a custom PNG in the Cover Studio).
+                  <p className="text-xs text-[var(--ink-muted)]">
+                    No transparent PNG logos returned (verify Fanart.tv or TMDB API keys in Settings, or upload a custom PNG in Disc Cover Studio).
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                     {(data?.logos ?? []).map((l) => {
-                      const active = selectedLogo?.id === l.id;
+                      const selIdx = selectedLogos.findIndex((item) => item.id === l.id);
+                      const active = selIdx !== -1;
                       return (
                         <button
                           key={l.id}
                           type="button"
-                          onClick={() => setSelectedLogo(active ? null : l)}
-                          className={`relative overflow-hidden rounded-lg border text-left transition ${
+                          onClick={() => toggleLogo(l)}
+                          className={`relative overflow-hidden rounded-md border text-left transition ${
                             active
-                              ? "border-indigo-400 ring-2 ring-indigo-500/50"
-                              : "border-slate-800 hover:border-slate-600"
+                              ? "border-[var(--bd-accent)] ring-2 ring-[var(--bd-accent)]/40"
+                              : "border-[var(--border-hairline)] hover:border-[var(--border-strong)]"
                           }`}
                         >
                           <div className="checkerboard-bg h-28 flex items-center justify-center p-2">
@@ -224,15 +355,18 @@ export function ArtworkPickerModal({ franchise, onClose, onSaved }: ArtworkPicke
                               className="max-h-full max-w-full object-contain"
                             />
                           </div>
-                          <div className="p-1.5 text-[10px] bg-slate-950/95 flex items-center justify-between">
-                            <span className="font-medium text-sky-300">{l.badge} ({l.language})</span>
-                            <span className="text-slate-400">
+                          <div className="p-1.5 text-[10px] bg-[var(--bg-card)] border-t border-[var(--border-hairline)] flex items-center justify-between gap-1 tabular-nums">
+                            <span className="font-semibold text-[var(--bd-ink)] truncate">
+                              {l.badge} ({l.language})
+                            </span>
+                            <span className="text-[var(--ink-muted)] shrink-0">
                               {l.width && l.height ? `${l.width}×${l.height}` : ""}
                             </span>
                           </div>
                           {active && (
-                            <span className="absolute top-1.5 right-1.5 rounded-full bg-indigo-600 p-1 text-white">
+                            <span className="absolute top-1.5 right-1.5 rounded-full bg-[var(--bd-accent)] px-1.5 py-0.5 text-[10px] font-bold text-white flex items-center gap-0.5">
                               <Check className="h-3 w-3" />
+                              {multiSelect ? selIdx + 1 : ""}
                             </span>
                           )}
                         </button>
@@ -246,23 +380,30 @@ export function ArtworkPickerModal({ franchise, onClose, onSaved }: ArtworkPicke
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-slate-800 px-5 py-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={saving || (!selectedPoster && !selectedLogo)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
-          >
-            {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Save Selected Artwork
-          </button>
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] px-5 py-3">
+          <span className="text-[11px] text-[var(--ink-muted)]">
+            {targetSeasonId ? "Saving specifically to the selected season" : "Saving as franchise default artwork"}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving || totalSelectedCount === 0}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--bd-accent)] bg-[var(--bd-accent)] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[var(--bd-accent-hover)] disabled:opacity-40"
+            >
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {multiSelect && totalSelectedCount > 1
+                ? `Save Selected Artwork (${totalSelectedCount})`
+                : "Save Selected Artwork"}
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import json
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
 
-# Load workspace .env if present (never overrides explicit environment variables)
+# Load workspace .env if present (never overrides explicit env vars, and skipped during pytest)
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ENV_FILE = _REPO_ROOT / ".env"
-if _ENV_FILE.exists():
+if _ENV_FILE.exists() and "pytest" not in sys.modules and not os.getenv("PYTEST_CURRENT_TEST"):
     load_dotenv(_ENV_FILE, override=False)
 
 MediaType = Literal["CD", "DVD", "BD"]
@@ -57,6 +59,77 @@ def get_anime_container_root() -> Path:
 
 def get_windows_host_root() -> str:
     return os.getenv("WINDOWS_HOST_ROOT", r"V:\Anime")
+
+
+def get_env_anime_roots() -> list[dict[str, object]]:
+    """
+    Build initial list of anime root mappings from environment variables.
+    Supports primary `ANIME_CONTAINER_ROOT` + `WINDOWS_HOST_ROOT`, plus optional
+    `ANIME_EXTRA_ROOTS` (JSON list or `;`-delimited `[label|]container_path=windows_host_root`).
+    """
+    roots: list[dict[str, object]] = [
+        {
+            "id": "root_1",
+            "label": "Primary",
+            "container_path": str(get_anime_container_root()),
+            "windows_host_root": get_windows_host_root(),
+            "enabled": True,
+        }
+    ]
+    raw_extra = os.getenv("ANIME_EXTRA_ROOTS", "").strip()
+    if not raw_extra:
+        return roots
+
+    if raw_extra.startswith("["):
+        try:
+            parsed = json.loads(raw_extra)
+            if isinstance(parsed, list):
+                for idx, item in enumerate(parsed, start=2):
+                    if not isinstance(item, dict):
+                        continue
+                    cpath = str(item.get("container_path") or "").strip()
+                    wpath = str(item.get("windows_host_root") or cpath).strip()
+                    if cpath:
+                        roots.append(
+                            {
+                                "id": str(item.get("id") or f"root_{idx}"),
+                                "label": str(item.get("label") or f"Folder {idx}"),
+                                "container_path": cpath,
+                                "windows_host_root": wpath,
+                                "enabled": bool(item.get("enabled", True)),
+                            }
+                        )
+                return roots
+        except Exception:
+            pass
+
+    for idx, entry in enumerate(raw_extra.split(";"), start=2):
+        entry = entry.strip()
+        if not entry:
+            continue
+        label = f"Folder {idx}"
+        if "|" in entry and "=" in entry:
+            label_part, rest = entry.split("|", 1)
+            if label_part.strip():
+                label = label_part.strip()
+            entry = rest.strip()
+        if "=" in entry:
+            cpath, wpath = entry.split("=", 1)
+        else:
+            cpath, wpath = entry, entry
+        cpath = cpath.strip()
+        wpath = wpath.strip() or cpath
+        if cpath:
+            roots.append(
+                {
+                    "id": f"root_{idx}",
+                    "label": label,
+                    "container_path": cpath,
+                    "windows_host_root": wpath,
+                    "enabled": True,
+                }
+            )
+    return roots
 
 
 def get_export_container_root() -> Path:
@@ -116,4 +189,17 @@ def resolve_non_destructive_cd_target(
         alt = cd_dir / f"{stem}_{idx}{suffix}"
         if not alt.exists():
             return alt
+    return None
+
+
+def resolve_non_destructive_cd_target_any(
+    anime_roots: list[Path],
+    season_folder: Path,
+    desired_filename: str,
+) -> Path | None:
+    """Validate `season_folder` against any configured anime root and return a safe new `cd/` path."""
+    for root in anime_roots:
+        target = resolve_non_destructive_cd_target(root, season_folder, desired_filename)
+        if target is not None:
+            return target
     return None

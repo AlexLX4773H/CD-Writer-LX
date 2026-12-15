@@ -7,16 +7,71 @@ import string
 import zipfile
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from app.db.store import AppSettings
-from app.models.cover import ColorPair, CoverConfig, PhotoLayer, TextLayer
+from app.models.cover import ColorPair, CoverConfig, PhotoLayer, PrintMediaPreset, TextLayer
 from app.models.library import AnimeFranchise, LibraryIndex
 from app.models.planner import PlannedDisc
 from app.services.color_extractor import extract_colors_from_image
 from app.services.dxp_generator import sanitize_windows_filename
 
 _ID_ALPHABET = string.ascii_letters + string.digits
+BD_BADGE_TOKEN = "__BD_BADGE__"
+UNCENSORED_U_COLOR = [245, 153, 185, 255]
+UNCENSORED_U_OUTLINE = [0, 0, 0, 255]
+
+
+def get_bd_badge_path() -> Path | None:
+    """Resolve bundled Blu-ray badge PNG inside app/assets or fallback docs/."""
+    candidates = [
+        Path(__file__).resolve().parents[1] / "assets" / "Blu-ray_Disc.svg.png",
+        Path(__file__).resolve().parents[3] / "docs" / "Blu-ray_Disc.svg.png",
+    ]
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def _append_disc_overlays(
+    photos: list[PhotoLayer],
+    messages: list[TextLayer],
+    is_bd: bool,
+    is_uncensored: bool,
+) -> None:
+    if is_bd:
+        bd_path = get_bd_badge_path()
+        photos.append(
+            PhotoLayer(
+                slot_id="bd_badge",
+                role="badge",
+                side="full",
+                franchise_id="",
+                image_path=BD_BADGE_TOKEN,
+                filename="Blu-ray_Disc.svg.png",
+                originalsize=_image_dims(str(bd_path) if bd_path else None, (2560, 1373)),
+                center=[0.0, 250.0],
+                scale=0.111,
+                zindex=1004,
+            )
+        )
+    if is_uncensored:
+        messages.append(
+            TextLayer(
+                layer_id="uncensored_u",
+                side="full",
+                franchise_id=None,
+                content="U",
+                font_name="Pristina",
+                font_size=30.0,
+                color=list(UNCENSORED_U_COLOR),
+                bold=True,
+                outline=True,
+                outline_color=list(UNCENSORED_U_OUTLINE),
+                center=[531.39, 0.0],
+                size=[212, 212],
+                scale=1.0,
+                zindex=1005,
+            )
+        )
 
 
 def _rand_id(length: int = 10) -> str:
@@ -33,10 +88,19 @@ def _image_dims(path: str | None, fallback: tuple[int, int]) -> list[int]:
     return [fallback[0], fallback[1]]
 
 
-def _resolve_franchise_art(franchise: AnimeFranchise) -> tuple[str | None, str | None]:
+def _resolve_franchise_art(
+    franchise: AnimeFranchise,
+    preferred_season_ids: list[str] | None = None,
+) -> tuple[str | None, str | None]:
     bg: str | None = None
     logo: str | None = None
-    for season in franchise.seasons:
+    ordered_seasons = franchise.seasons
+    if preferred_season_ids:
+        pref_set = set(preferred_season_ids)
+        ordered_seasons = [s for s in franchise.seasons if s.id in pref_set] + [
+            s for s in franchise.seasons if s.id not in pref_set
+        ]
+    for season in ordered_seasons:
         if not bg and season.artwork.background_jpg:
             bg = season.artwork.background_jpg
         if not logo and season.artwork.logo_png:
@@ -105,6 +169,20 @@ def _make_collage_bytes(bg_paths: list[str | None], out_size: int = 1701) -> byt
     return buf.getvalue()
 
 
+def _resolve_default_print_preset(media_type: str, settings: AppSettings) -> PrintMediaPreset:
+    presets = settings.print_presets or []
+    if settings.default_print_preset_id:
+        pinned = next((p for p in presets if p.id == settings.default_print_preset_id), None)
+        if pinned is not None:
+            return pinned
+    matched = next((p for p in presets if p.media_type == media_type), None)
+    if matched is not None:
+        return matched
+    if presets:
+        return presets[0]
+    return PrintMediaPreset(id="hp_dvd", name="Hp DVD", inner_mm=23.0, outer_mm=118.0, media_type="DVD")
+
+
 def build_default_cover_config(
     disc: PlannedDisc,
     library: LibraryIndex,
@@ -112,10 +190,21 @@ def build_default_cover_config(
     template_override: str | None = None,
 ) -> CoverConfig:
     """Build default CoverConfig (`DL_001`, `DL_007`, or `DL_COLLAGE`) for a planned disc."""
+    preset = _resolve_default_print_preset(disc.media_type, settings)
     franchise_map = {f.id: f for f in library.franchises}
     fids = [fid for fid in disc.distinct_franchises if fid in franchise_map]
     if not fids and library.franchises:
         fids = [library.franchises[0].id]
+
+    season_uncensored_map = {
+        s.id: s.is_uncensored for f in library.franchises for s in f.seasons
+    }
+    has_uncensored = bool(
+        disc.has_uncensored
+        or any(seg.is_uncensored or season_uncensored_map.get(seg.season_id, False) for seg in disc.segments)
+        or (not disc.segments and any(franchise_map[fid].is_uncensored for fid in fids))
+    )
+    is_bd = disc.media_type == "BD"
 
     if template_override in {"DL_001", "DL_007", "DL_COLLAGE"}:
         template_id = template_override
@@ -140,7 +229,8 @@ def build_default_cover_config(
                 ("right", right_fid, right_f, 2, 435.0, [300.0, -560.0], [285.0, -355.0]),
             ]
         ):
-            bg_path, logo_path = _resolve_franchise_art(fr)
+            pref_sids = [seg.season_id for seg in disc.segments if seg.franchise_id == fid]
+            bg_path, logo_path = _resolve_franchise_art(fr, pref_sids)
             bg_dims = _image_dims(bg_path, (1000, 1426))
             bg_scale = round(max(891.0 / bg_dims[0], 1776.0 / bg_dims[1]), 6)
             photos.append(
@@ -217,9 +307,13 @@ def build_default_cover_config(
                     )
                 )
 
+        _append_disc_overlays(photos, messages, is_bd=is_bd, is_uncensored=has_uncensored)
         return CoverConfig(
             disc_index=disc.disc_index,
             template_id="DL_007",
+            print_preset_id=preset.id,
+            inner_diameter_mm=preset.inner_mm,
+            outer_diameter_mm=preset.outer_mm,
             featured_franchise_ids=[left_fid, right_fid],
             photos=photos,
             messages=messages,
@@ -230,7 +324,8 @@ def build_default_cover_config(
         featured = fids[:4]
         collage_paths: list[str] = []
         for fid in featured:
-            bg, _ = _resolve_franchise_art(franchise_map[fid])
+            pref_sids = [seg.season_id for seg in disc.segments if seg.franchise_id == fid]
+            bg, _ = _resolve_franchise_art(franchise_map[fid], pref_sids)
             if bg:
                 collage_paths.append(bg)
         photos.append(
@@ -255,7 +350,8 @@ def build_default_cover_config(
         ]
         for idx, fid in enumerate(featured):
             fr = franchise_map[fid]
-            bg_path, logo_path = _resolve_franchise_art(fr)
+            pref_sids = [seg.season_id for seg in disc.segments if seg.franchise_id == fid]
+            bg_path, logo_path = _resolve_franchise_art(fr, pref_sids)
             colors = _extract_franchise_colors(bg_path, logo_path)
             swatches_by_side[fid] = colors.swatches
             pos = logo_positions[idx]
@@ -293,9 +389,13 @@ def build_default_cover_config(
                         zindex=1005 + idx,
                     )
                 )
+        _append_disc_overlays(photos, messages, is_bd=is_bd, is_uncensored=has_uncensored)
         return CoverConfig(
             disc_index=disc.disc_index,
             template_id="DL_COLLAGE",
+            print_preset_id=preset.id,
+            inner_diameter_mm=preset.inner_mm,
+            outer_diameter_mm=preset.outer_mm,
             featured_franchise_ids=featured,
             photos=photos,
             messages=messages,
@@ -305,7 +405,8 @@ def build_default_cover_config(
     # Default single-anime DL_001
     fid = fids[0]
     fr = franchise_map[fid]
-    bg_path, logo_path = _resolve_franchise_art(fr)
+    pref_sids = [seg.season_id for seg in disc.segments if seg.franchise_id == fid]
+    bg_path, logo_path = _resolve_franchise_art(fr, pref_sids)
     bg_dims = _image_dims(bg_path, (1000, 1426))
     bg_scale = round(max(1701.0 / bg_dims[0], 1701.0 / bg_dims[1]), 6)
 
@@ -381,9 +482,13 @@ def build_default_cover_config(
             )
         )
 
+    _append_disc_overlays(photos, messages, is_bd=is_bd, is_uncensored=has_uncensored)
     return CoverConfig(
         disc_index=disc.disc_index,
         template_id="DL_001",
+        print_preset_id=preset.id,
+        inner_diameter_mm=preset.inner_mm,
+        outer_diameter_mm=preset.outer_mm,
         featured_franchise_ids=[fid],
         photos=photos,
         messages=messages,
@@ -491,7 +596,12 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
         )
         raw_bytes: bytes | None = None
 
-        if photo.image_path.startswith("__COLLAGE__:"):
+        if photo.image_path == BD_BADGE_TOKEN:
+            bd_path = get_bd_badge_path()
+            if bd_path and bd_path.is_file():
+                raw_bytes = bd_path.read_bytes()
+                filename = "Blu-ray_Disc.svg.png"
+        elif photo.image_path.startswith("__COLLAGE__:"):
             paths = [p for p in photo.image_path[len("__COLLAGE__:") :].split("|") if p]
             raw_bytes = _make_collage_bytes(paths, out_size=1701)
             filename = "collage_bg.jpg"
@@ -654,6 +764,130 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
             zf.writestr(asset_zip_path, raw_bytes)
 
     return buf.getvalue()
+
+
+def _load_pil_font(font_name: str, px_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = [
+        f"{font_name}.ttf",
+        f"C:/Windows/Fonts/{font_name.lower().replace(' ', '')}.ttf",
+        "C:/Windows/Fonts/georgia.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    for cand in candidates:
+        try:
+            return ImageFont.truetype(cand, px_size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def render_disc_print_png(cover: CoverConfig) -> bytes:
+    """
+    Render a 120x120 mm (1701x1701 px @ 360 DPI) RGBA disc print PNG clipped
+    strictly to the chosen `inner_diameter_mm` and `outer_diameter_mm`.
+    """
+    size = 1701
+    half = size / 2.0
+    canvas = Image.new("RGBA", (size, size), (18, 22, 30, 255))
+
+    sorted_photos = sorted(cover.photos, key=lambda p: p.zindex)
+    for photo in sorted_photos:
+        layer_src: Image.Image | None = None
+        if photo.image_path == BD_BADGE_TOKEN:
+            bd_path = get_bd_badge_path()
+            if bd_path and bd_path.is_file():
+                try:
+                    layer_src = Image.open(bd_path).convert("RGBA")
+                except Exception:
+                    layer_src = None
+        elif photo.image_path.startswith("__COLLAGE__:"):
+            paths = [p for p in photo.image_path[len("__COLLAGE__:") :].split("|") if p]
+            layer_src = Image.open(io.BytesIO(_make_collage_bytes(paths, out_size=size))).convert("RGBA")
+        elif photo.image_path and Path(photo.image_path).is_file():
+            try:
+                layer_src = Image.open(photo.image_path).convert("RGBA")
+            except Exception:
+                layer_src = None
+        elif photo.role == "background":
+            layer_src = Image.open(io.BytesIO(_make_placeholder_poster_bytes(photo.franchise_id))).convert("RGBA")
+
+        if layer_src is None:
+            continue
+
+        orig_w = photo.originalsize[0] if photo.originalsize else layer_src.width
+        orig_h = photo.originalsize[1] if len(photo.originalsize) > 1 else layer_src.height
+        target_w = max(1, int(round(orig_w * photo.scale)))
+        target_h = max(1, int(round(orig_h * photo.scale)))
+        resized = layer_src.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+        cx = half + photo.center[0]
+        cy = half + photo.center[1]
+        paste_x = int(round(cx - target_w / 2.0))
+        paste_y = int(round(cy - target_h / 2.0))
+
+        temp_layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        temp_layer.paste(resized, (paste_x, paste_y), resized)
+
+        if cover.template_id == "DL_007" and photo.frame_index in (1, 2):
+            frame_mask = Image.new("L", (size, size), 0)
+            fdraw = ImageDraw.Draw(frame_mask)
+            if photo.frame_index == 1:
+                fdraw.rectangle([0, 0, int(half), size], fill=255)
+            else:
+                fdraw.rectangle([int(half), 0, size, size], fill=255)
+            existing_alpha = temp_layer.getchannel("A")
+            temp_layer.putalpha(ImageChops.multiply(existing_alpha, frame_mask))
+
+        canvas = Image.alpha_composite(canvas, temp_layer)
+
+    # Render text layers
+    draw = ImageDraw.Draw(canvas)
+    for msg in sorted(cover.messages, key=lambda m: m.zindex):
+        if not msg.content.strip():
+            continue
+        px_size = max(18, int(round(msg.font_size * 4.7 * msg.scale)))
+        font = _load_pil_font(msg.font_name, px_size)
+        cx = half + msg.center[0]
+        cy = half + msg.center[1]
+        fill = tuple(int(c) for c in msg.color[:4]) if len(msg.color) >= 4 else (255, 255, 255, 255)
+        stroke = (
+            tuple(int(c) for c in msg.outline_color[:4])
+            if len(msg.outline_color) >= 4
+            else (20, 20, 24, 255)
+        )
+        draw.text(
+            (cx, cy),
+            msg.content,
+            font=font,
+            fill=fill,
+            anchor="mm",
+            stroke_width=8 if msg.outline else 0,
+            stroke_fill=stroke if msg.outline else None,
+        )
+
+    # Apply antialiased 120mm printable ring mask (supersampled 2x)
+    outer_mm = max(70.0, min(120.0, float(cover.outer_diameter_mm)))
+    inner_mm = max(5.0, min(outer_mm - 5.0, float(cover.inner_diameter_mm)))
+    outer_r = (outer_mm / 120.0) * half
+    inner_r = (inner_mm / 120.0) * half
+
+    hi_size = size * 2
+    hi_half = hi_size / 2.0
+    ring_hi = Image.new("L", (hi_size, hi_size), 0)
+    rdraw = ImageDraw.Draw(ring_hi)
+    or2 = outer_r * 2.0
+    ir2 = inner_r * 2.0
+    rdraw.ellipse([hi_half - or2, hi_half - or2, hi_half + or2, hi_half + or2], fill=255)
+    rdraw.ellipse([hi_half - ir2, hi_half - ir2, hi_half + ir2, hi_half + ir2], fill=0)
+    ring_mask = ring_hi.resize((size, size), Image.Resampling.LANCZOS)
+
+    final_alpha = ImageChops.multiply(canvas.getchannel("A"), ring_mask)
+    canvas.putalpha(final_alpha)
+
+    out = io.BytesIO()
+    canvas.save(out, format="PNG", dpi=(360, 360))
+    return out.getvalue()
 
 
 def build_etdx_filename(disc: PlannedDisc, total_discs: int, library: LibraryIndex) -> str:

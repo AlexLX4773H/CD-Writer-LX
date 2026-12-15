@@ -1,7 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeftRight, ImagePlus, Plus, Save, Trash2, Upload } from "lucide-react";
-import { api, artImageUrl } from "../api/client";
-import type { AnimeFranchise, BurnPlan, CoverConfig, PhotoLayer, TextLayer } from "../types";
+import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  ArrowLeftRight,
+  Download,
+  FolderOutput,
+  ImagePlus,
+  Move,
+  Plus,
+  RotateCcw,
+  Save,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import { api, artImageUrl, BD_BADGE_TOKEN, bdBadgeUrl } from "../api/client";
+import type {
+  AnimeFranchise,
+  BurnPlan,
+  CoverConfig,
+  MediaType,
+  PhotoLayer,
+  PrintMediaPreset,
+  TextLayer,
+} from "../types";
 import { hexToRgba, rgbaToCss, rgbaToHex } from "../utils/format";
 
 interface CoverEditorCanvasProps {
@@ -10,15 +31,24 @@ interface CoverEditorCanvasProps {
   coversByDisc: Record<number, CoverConfig>;
   selectedDiscIdx: number;
   artCacheBust: number;
+  printPresets: PrintMediaPreset[];
+  onSavePrintPresets: (presets: PrintMediaPreset[]) => Promise<void>;
   onSelectDiscIdx: (discIndex: number) => void;
   onUpdateCover: (discIndex: number, cover: CoverConfig) => void;
-  onOpenArtPicker: (franchise: AnimeFranchise) => void;
+  onResetCover: (discIndex: number) => Promise<void>;
+  onOpenArtPicker: (franchise: AnimeFranchise, seasonId?: string) => void;
   onArtUploaded: () => void;
 }
 
-const CANVAS_PX = 520;
+const CANVAS_PX = 760;
 const EPSON_SIZE = 1701;
 const SCALE_FACTOR = CANVAS_PX / EPSON_SIZE;
+
+const DISC_TAB_ACCENT: Record<MediaType, string> = {
+  CD: "disc-sheen-cd",
+  DVD: "disc-sheen-dvd",
+  BD: "disc-sheen-bd",
+};
 
 export function CoverEditorCanvas({
   plan,
@@ -26,8 +56,11 @@ export function CoverEditorCanvas({
   coversByDisc,
   selectedDiscIdx,
   artCacheBust,
+  printPresets,
+  onSavePrintPresets,
   onSelectDiscIdx,
   onUpdateCover,
+  onResetCover,
   onOpenArtPicker,
   onArtUploaded,
 }: CoverEditorCanvasProps) {
@@ -38,7 +71,19 @@ export function CoverEditorCanvas({
 
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [downloadingPng, setDownloadingPng] = useState(false);
+  const [savingCdPng, setSavingCdPng] = useState(false);
+  const [cdPngNotice, setCdPngNotice] = useState<{
+    savedPath?: string | null;
+    warning?: string | null;
+    error?: string | null;
+  } | null>(null);
+  const [newPresetName, setNewPresetName] = useState("");
+  const [newPresetInner, setNewPresetInner] = useState("23");
+  const [newPresetOuter, setNewPresetOuter] = useState("118");
+  const [savingPresets, setSavingPresets] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
@@ -74,9 +119,29 @@ export function CoverEditorCanvas({
   useEffect(() => {
     if (!cover) return;
 
+    const resolvePhotoUrl = (p: PhotoLayer): string | null => {
+      if (p.image_path === BD_BADGE_TOKEN) {
+        return bdBadgeUrl();
+      }
+      const fr = franchiseMap[p.franchise_id];
+      const hasArt = p.role === "background" ? fr?.has_poster : fr?.has_logo;
+      if ((!hasArt && !p.image_path) || p.image_path.startsWith("__COLLAGE__:")) {
+        return null;
+      }
+      return artImageUrl(
+        p.franchise_id,
+        p.role === "background" ? "bg" : "logo",
+        false,
+        artCacheBust,
+        p.image_path ? { variantPath: p.image_path } : undefined
+      );
+    };
+
     const loadImg = (url: string): Promise<HTMLImageElement | null> => {
       const existing = imageCacheRef.current.get(url);
-      if (existing && existing.complete) return Promise.resolve(existing);
+      if (existing && existing.complete && existing.naturalWidth > 0) {
+        return Promise.resolve(existing);
+      }
       return new Promise((resolve) => {
         const img = new Image();
         img.crossOrigin = "anonymous";
@@ -89,27 +154,11 @@ export function CoverEditorCanvas({
       });
     };
 
-    let cancelled = false;
-    const drawAll = async () => {
+    const renderScene = (loadedPhotos: Array<{ photo: PhotoLayer; img: HTMLImageElement | null }>) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
-
-      const loadedPhotos = await Promise.all(
-        cover.photos.map(async (p) => {
-          const fr = franchiseMap[p.franchise_id];
-          const hasArt = p.role === "background" ? fr?.has_poster : fr?.has_logo;
-          if (!hasArt || p.image_path.startsWith("__COLLAGE__:")) {
-            return { photo: p, img: null as HTMLImageElement | null };
-          }
-          const url = artImageUrl(p.franchise_id, p.role === "background" ? "bg" : "logo", false, artCacheBust);
-          const img = await loadImg(url);
-          return { photo: p, img };
-        })
-      );
-
-      if (cancelled) return;
 
       ctx.clearRect(0, 0, CANVAS_PX, CANVAS_PX);
       ctx.save();
@@ -119,8 +168,8 @@ export function CoverEditorCanvas({
       ctx.arc(CANVAS_PX / 2, CANVAS_PX / 2, CANVAS_PX / 2 - 2, 0, Math.PI * 2);
       ctx.clip();
 
-      // Base background
-      ctx.fillStyle = "#111827";
+      // Base disc background
+      ctx.fillStyle = "#161a24";
       ctx.fillRect(0, 0, CANVAS_PX, CANVAS_PX);
 
       // Sort photos by zindex
@@ -142,20 +191,20 @@ export function CoverEditorCanvas({
         const w = (photo.originalsize[0] || 1000) * photo.scale * SCALE_FACTOR;
         const h = (photo.originalsize[1] || 1000) * photo.scale * SCALE_FACTOR;
 
-        if (img) {
+        if (img && img.naturalWidth > 0) {
           ctx.drawImage(img, cx - w / 2, cy - h / 2, w, h);
         } else if (photo.role === "background") {
           const grad = ctx.createLinearGradient(0, 0, 0, CANVAS_PX);
-          grad.addColorStop(0, "#1e293b");
-          grad.addColorStop(1, "#0f172a");
+          grad.addColorStop(0, "#262d3d");
+          grad.addColorStop(1, "#161b26");
           ctx.fillStyle = grad;
           ctx.fillRect(cx - w / 2, cy - h / 2, w, h);
         }
 
         if (selectedLayerId === photo.slot_id) {
-          ctx.strokeStyle = "#38bdf8";
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = "#60a5fa";
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 5]);
           ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
         }
         ctx.restore();
@@ -164,7 +213,7 @@ export function CoverEditorCanvas({
       // DL_007 vertical split guide
       if (cover.template_id === "DL_007") {
         ctx.save();
-        ctx.strokeStyle = "rgba(255,255,255,0.22)";
+        ctx.strokeStyle = "rgba(255,255,255,0.28)";
         ctx.setLineDash([5, 5]);
         ctx.beginPath();
         ctx.moveTo(CANVAS_PX / 2, 0);
@@ -173,19 +222,19 @@ export function CoverEditorCanvas({
         ctx.restore();
       }
 
-      // Draw text layers
+      // Draw text layers scaled cleanly to match Epson/PNG coordinates
       const sortedMsgs = [...cover.messages].sort((a, b) => a.zindex - b.zindex);
       for (const msg of sortedMsgs) {
         if (!msg.content.trim()) continue;
         ctx.save();
         const cx = CANVAS_PX / 2 + msg.center[0] * SCALE_FACTOR;
         const cy = CANVAS_PX / 2 + msg.center[1] * SCALE_FACTOR;
-        const pxSize = Math.max(11, msg.font_size * 1.45 * msg.scale);
-        ctx.font = `${msg.bold ? "700" : "400"} ${pxSize}px "${msg.font_name}", Georgia, cursive, sans-serif`;
+        const pxSize = Math.max(12, msg.font_size * 4.7 * SCALE_FACTOR * msg.scale);
+        ctx.font = `${msg.bold ? "700" : "400"} ${pxSize}px "${msg.font_name}", "Segoe Script", Georgia, cursive, sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         if (msg.outline) {
-          ctx.lineWidth = 4;
+          ctx.lineWidth = Math.max(2.5, 8 * SCALE_FACTOR);
           ctx.lineJoin = "round";
           ctx.strokeStyle = rgbaToCss(msg.outline_color);
           ctx.strokeText(msg.content, cx, cy);
@@ -197,31 +246,94 @@ export function CoverEditorCanvas({
           const bw = (msg.size[0] || 425) * SCALE_FACTOR;
           const bh = (msg.size[1] || 141) * SCALE_FACTOR;
           ctx.strokeStyle = "#facc15";
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 4]);
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 5]);
           ctx.strokeRect(cx - bw / 2, cy - bh / 2, bw, bh);
         }
         ctx.restore();
       }
 
-      // Center 43mm spindle hole keep-out ring
-      const spindleR = (305 / EPSON_SIZE) * CANVAS_PX;
+      // Printable outer edge mask (120mm total canvas vs selected Outer diameter, e.g. 118mm)
+      const totalRadius = CANVAS_PX / 2;
+      const outerMm = Math.max(70, Math.min(120, cover.outer_diameter_mm || 118));
+      const innerMm = Math.max(5, Math.min(outerMm - 5, cover.inner_diameter_mm || 23));
+      const printableOuterR = (outerMm / 120) * totalRadius;
+      const printableInnerR = (innerMm / 120) * totalRadius;
+      const centerHoleR = (15 / 120) * totalRadius;
+
+      if (outerMm < 120) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(totalRadius, totalRadius, totalRadius, 0, Math.PI * 2);
+        ctx.arc(totalRadius, totalRadius, printableOuterR, 0, Math.PI * 2, true);
+        ctx.fillStyle = "rgba(18, 22, 30, 0.58)";
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(totalRadius, totalRadius, printableOuterR, 0, Math.PI * 2);
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = "rgba(226, 232, 240, 0.72)";
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Printable inner hub cutout ring (selected preset inner diameter, e.g. 20/22/23 mm)
       ctx.save();
       ctx.beginPath();
-      ctx.arc(CANVAS_PX / 2, CANVAS_PX / 2, spindleR, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(2, 6, 23, 0.72)";
+      ctx.arc(totalRadius, totalRadius, printableInnerR, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(18, 22, 30, 0.80)";
       ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.5)";
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = "rgba(214, 220, 230, 0.75)";
       ctx.stroke();
-      ctx.fillStyle = "rgba(148, 163, 184, 0.65)";
-      ctx.font = "500 10px sans-serif";
+
+      // Physical 15mm center spindle hole hint
+      ctx.beginPath();
+      ctx.arc(totalRadius, totalRadius, centerHoleR, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(10, 12, 18, 0.92)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = "rgba(226, 232, 240, 0.90)";
+      ctx.font = "600 11px sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText("43mm Hub", CANVAS_PX / 2, CANVAS_PX / 2);
+      ctx.fillText(`${innerMm}mm`, totalRadius, totalRadius - (printableInnerR + centerHoleR) * 0.45);
       ctx.restore();
 
       ctx.restore();
+    };
+
+    let cancelled = false;
+    const drawAll = async () => {
+      try {
+        // Immediately paint synchronous pass from already-cached images so canvas is never blank while loading
+        const immediate = cover.photos.map((p) => {
+          const url = resolvePhotoUrl(p);
+          const cached = url ? imageCacheRef.current.get(url) ?? null : null;
+          return {
+            photo: p,
+            img: cached && cached.complete && cached.naturalWidth > 0 ? cached : null,
+          };
+        });
+        renderScene(immediate);
+
+        const loadedPhotos = await Promise.all(
+          cover.photos.map(async (p) => {
+            const url = resolvePhotoUrl(p);
+            if (!url) return { photo: p, img: null as HTMLImageElement | null };
+            const img = await loadImg(url);
+            return { photo: p, img };
+          })
+        );
+        if (!cancelled) {
+          renderScene(loadedPhotos);
+        }
+      } catch {
+        // Leave synchronous disc frame intact if an asset probe throws
+      }
     };
 
     void drawAll();
@@ -232,7 +344,7 @@ export function CoverEditorCanvas({
 
   if (!plan || activeDiscs.length === 0 || !currentDisc || !cover) {
     return (
-      <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/30 p-10 text-center text-sm text-slate-400">
+      <div className="rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-panel)] p-10 text-center text-sm text-[var(--ink-secondary)]">
         Select anime and build a disc plan first to customize and preview Epson Photo+ disc covers.
       </div>
     );
@@ -287,8 +399,10 @@ export function CoverEditorCanvas({
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const drag = dragRef.current;
     if (!drag) return;
-    const dx = (e.clientX - drag.startClientX) / SCALE_FACTOR;
-    const dy = (e.clientY - drag.startClientY) / SCALE_FACTOR;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cssToEpson = rect.width ? EPSON_SIZE / rect.width : 1 / SCALE_FACTOR;
+    const dx = (e.clientX - drag.startClientX) * cssToEpson;
+    const dy = (e.clientY - drag.startClientY) * cssToEpson;
     const nx = Number((drag.origCenterX + dx).toFixed(2));
     const ny = Number((drag.origCenterY + dy).toFixed(2));
 
@@ -392,50 +506,397 @@ export function CoverEditorCanvas({
   const handleCustomUpload = async (
     franchiseId: string,
     kind: "bg" | "logo",
-    file: File | undefined
+    file: File | undefined,
+    seasonId?: string
   ) => {
     if (!file) return;
-    await api.uploadCustomArt(franchiseId, kind, file);
+    await api.uploadCustomArt(franchiseId, kind, file, seasonId);
     onArtUploaded();
   };
 
+  const handleApplySavedVariant = (
+    franchiseId: string,
+    role: "background" | "logo",
+    variantPath: string
+  ) => {
+    const filename =
+      variantPath.split(/[\\/]/).pop() || (role === "background" ? "poster.jpg" : "logo.png");
+    const url = artImageUrl(
+      franchiseId,
+      role === "background" ? "bg" : "logo",
+      false,
+      artCacheBust,
+      { variantPath }
+    );
+
+    const applyUpdate = (dims?: [number, number]) => {
+      onUpdateCover(currentDisc.disc_index, {
+        ...cover,
+        photos: cover.photos.map((p) => {
+          if (p.franchise_id !== franchiseId || p.role !== role) return p;
+          if (!dims || dims[0] <= 0 || dims[1] <= 0) {
+            return { ...p, image_path: variantPath, filename };
+          }
+          let nextScale = p.scale;
+          if (role === "background") {
+            const targetW = cover.template_id === "DL_007" ? 891 : EPSON_SIZE;
+            const targetH = cover.template_id === "DL_007" ? 1776 : EPSON_SIZE;
+            nextScale = Number(Math.max(targetW / dims[0], targetH / dims[1]).toFixed(6));
+          } else {
+            const maxW = cover.template_id === "DL_007" ? 620 : cover.template_id === "DL_COLLAGE" ? 520 : 820;
+            nextScale = Number(Math.min(1.0, maxW / dims[0]).toFixed(6));
+          }
+          return {
+            ...p,
+            image_path: variantPath,
+            filename,
+            originalsize: dims,
+            scale: nextScale,
+          };
+        }),
+      });
+    };
+
+    const probe = new Image();
+    probe.crossOrigin = "anonymous";
+    probe.onload = () => applyUpdate([probe.naturalWidth, probe.naturalHeight]);
+    probe.onerror = () => applyUpdate();
+    probe.src = url;
+  };
+
+  const activePreset =
+    printPresets.find((p) => p.id === cover.print_preset_id) ??
+    printPresets.find(
+      (p) =>
+        Math.abs(p.inner_mm - cover.inner_diameter_mm) < 0.05 &&
+        Math.abs(p.outer_mm - cover.outer_diameter_mm) < 0.05
+    ) ??
+    null;
+
+  const handleSelectPrintPreset = (preset: PrintMediaPreset) => {
+    onUpdateCover(currentDisc.disc_index, {
+      ...cover,
+      print_preset_id: preset.id,
+      inner_diameter_mm: preset.inner_mm,
+      outer_diameter_mm: preset.outer_mm,
+    });
+  };
+
+  const handleAddPrintPreset = async () => {
+    const trimmed = newPresetName.trim();
+    if (!trimmed) return;
+    const inner = Math.max(5, Math.min(60, Number(newPresetInner) || 23));
+    const outer = Math.max(inner + 10, Math.min(120, Number(newPresetOuter) || 118));
+    const created: PrintMediaPreset = {
+      id: `preset_${Date.now().toString(36)}`,
+      name: trimmed,
+      inner_mm: Number(inner.toFixed(1)),
+      outer_mm: Number(outer.toFixed(1)),
+      media_type: "ANY",
+    };
+    setSavingPresets(true);
+    try {
+      await onSavePrintPresets([...printPresets, created]);
+      handleSelectPrintPreset(created);
+      setNewPresetName("");
+    } finally {
+      setSavingPresets(false);
+    }
+  };
+
+  const handleDeleteSelectedPreset = async () => {
+    if (!activePreset || printPresets.length <= 1) return;
+    const remaining = printPresets.filter((p) => p.id !== activePreset.id);
+    setSavingPresets(true);
+    try {
+      await onSavePrintPresets(remaining);
+      if (remaining[0]) {
+        handleSelectPrintPreset(remaining[0]);
+      }
+    } finally {
+      setSavingPresets(false);
+    }
+  };
+
+  useEffect(() => {
+    setCdPngNotice(null);
+  }, [plan?.plan_id, currentDisc?.disc_index]);
+
+  const handleDownloadPrintPng = async () => {
+    setDownloadingPng(true);
+    try {
+      const blob = await api.renderCoverPng(cover);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const slugName = (activePreset?.name || "disc_cover").replace(/[^a-z0-9_-]+/gi, "_");
+      a.download = `disc_${currentDisc.disc_index}_${slugName}_120mm.png`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setDownloadingPng(false);
+    }
+  };
+
+  const handleSavePngToCd = async () => {
+    if (!plan) return;
+    setSavingCdPng(true);
+    setCdPngNotice(null);
+    try {
+      const res = await api.saveCoverPngToCd(cover, plan.plan_id);
+      setCdPngNotice({ savedPath: res.saved_path, warning: res.warning });
+    } catch (err) {
+      setCdPngNotice({ error: (err as Error).message });
+    } finally {
+      setSavingCdPng(false);
+    }
+  };
+
   const activePhoto = cover.photos.find((p) => p.slot_id === selectedLayerId) ?? null;
+  const activeText = cover.messages.find((m) => m.layer_id === selectedLayerId) ?? null;
+  const hasBdBadge = cover.photos.some(
+    (p) => p.slot_id === "bd_badge" || p.image_path === BD_BADGE_TOKEN
+  );
+  const hasUncensoredU = cover.messages.some(
+    (m) => m.layer_id === "uncensored_u" || m.content.trim().toUpperCase() === "U"
+  );
+
+  const handleToggleBdBadge = () => {
+    if (hasBdBadge) {
+      onUpdateCover(currentDisc.disc_index, {
+        ...cover,
+        photos: cover.photos.filter(
+          (p) => p.slot_id !== "bd_badge" && p.image_path !== BD_BADGE_TOKEN
+        ),
+      });
+      if (selectedLayerId === "bd_badge") setSelectedLayerId(null);
+      return;
+    }
+    const badgeLayer: PhotoLayer = {
+      slot_id: "bd_badge",
+      role: "badge",
+      side: "full",
+      franchise_id: "",
+      image_path: BD_BADGE_TOKEN,
+      filename: "Blu-ray_Disc.svg.png",
+      originalsize: [2560, 1373],
+      center: [0, 250],
+      scale: 0.111,
+      zindex: 1004,
+      frame_index: null,
+    };
+    onUpdateCover(currentDisc.disc_index, {
+      ...cover,
+      photos: [...cover.photos, badgeLayer],
+    });
+    setSelectedLayerId("bd_badge");
+  };
+
+  const handleToggleUncensoredU = () => {
+    if (hasUncensoredU) {
+      const removedIds = new Set(
+        cover.messages
+          .filter((m) => m.layer_id === "uncensored_u" || m.content.trim().toUpperCase() === "U")
+          .map((m) => m.layer_id)
+      );
+      onUpdateCover(currentDisc.disc_index, {
+        ...cover,
+        messages: cover.messages.filter((m) => !removedIds.has(m.layer_id)),
+      });
+      if (selectedLayerId && removedIds.has(selectedLayerId)) setSelectedLayerId(null);
+      return;
+    }
+    const uLayer: TextLayer = {
+      layer_id: "uncensored_u",
+      side: "full",
+      franchise_id: null,
+      content: "U",
+      font_name: "Pristina",
+      font_size: 30,
+      color: [245, 153, 185, 255],
+      bold: true,
+      outline: true,
+      outline_color: [0, 0, 0, 255],
+      center: [531.39, 0],
+      size: [212, 212],
+      scale: 1,
+      zindex: 1005,
+    };
+    onUpdateCover(currentDisc.disc_index, {
+      ...cover,
+      messages: [...cover.messages, uLayer],
+    });
+    setSelectedLayerId("uncensored_u");
+  };
+
+  const handleResetDiscCover = async () => {
+    setResetting(true);
+    setCdPngNotice(null);
+    try {
+      await onResetCover(currentDisc.disc_index);
+      setSelectedLayerId(null);
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const handleCenterLayer = (layerId: string, axis: "h" | "v" | "both") => {
+    const isPhoto = cover.photos.some((p) => p.slot_id === layerId);
+    if (isPhoto) {
+      onUpdateCover(currentDisc.disc_index, {
+        ...cover,
+        photos: cover.photos.map((p) =>
+          p.slot_id === layerId
+            ? {
+                ...p,
+                center: [
+                  axis === "v" ? p.center[0] : 0,
+                  axis === "h" ? p.center[1] : 0,
+                ],
+              }
+            : p
+        ),
+      });
+      return;
+    }
+    onUpdateCover(currentDisc.disc_index, {
+      ...cover,
+      messages: cover.messages.map((m) =>
+        m.layer_id === layerId
+          ? {
+              ...m,
+              center: [
+                axis === "v" ? m.center[0] : 0,
+                axis === "h" ? m.center[1] : 0,
+              ],
+            }
+          : m
+      ),
+    });
+  };
 
   return (
     <div className="space-y-3">
       {/* Disc Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          {activeDiscs.map((d) => (
-            <button
-              key={d.disc_index}
-              type="button"
-              onClick={() => onSelectDiscIdx(d.disc_index)}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                currentDisc.disc_index === d.disc_index
-                  ? "bg-indigo-600 text-white"
-                  : "bg-slate-800 text-slate-300 hover:bg-slate-700"
-              }`}
-            >
-              Disc {d.disc_index} ({d.media_type})
-            </button>
-          ))}
+          {activeDiscs.map((d) => {
+            const active = currentDisc.disc_index === d.disc_index;
+            return (
+              <button
+                key={d.disc_index}
+                type="button"
+                onClick={() => onSelectDiscIdx(d.disc_index)}
+                className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
+                  active
+                    ? DISC_TAB_ACCENT[d.media_type]
+                    : "bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+              >
+                Disc {d.disc_index} ({d.media_type})
+              </button>
+            );
+          })}
         </div>
 
-        <button
-          type="button"
-          onClick={handleSaveOverride}
-          disabled={saving}
-          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-        >
-          <Save className="h-3.5 w-3.5" />
-          {savedNotice ? "Saved!" : saving ? "Saving..." : "Save Cover"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleToggleBdBadge}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-bold transition ${
+              hasBdBadge
+                ? "disc-sheen-bd"
+                : "border-[var(--bd-border)] bg-[var(--bg-card)] text-[var(--bd-ink)] hover:bg-[var(--bd-tint)]"
+            }`}
+            title="Toggle Blu-ray Disc icon (Blu-ray_Disc.svg.png) on this disc"
+          >
+            BD
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleUncensoredU}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-bold transition ${
+              hasUncensoredU
+                ? "border-pink-500 bg-pink-500/20 text-pink-300 ring-1 ring-pink-400/50"
+                : "border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            }`}
+            title="Toggle uncensored 'U' overlay marker (Pristina 30pt pink)"
+          >
+            H
+          </button>
+
+          <button
+            type="button"
+            onClick={handleResetDiscCover}
+            disabled={resetting}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-xs font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            title="Reset all changes on this disc back to default artwork and labels"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            {resetting ? "Resetting..." : "Reset"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadPrintPng}
+            disabled={downloadingPng}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--dvd-border)] bg-[var(--dvd-tint)] px-3 py-1 text-xs font-semibold text-[var(--dvd-ink)] hover:brightness-95 disabled:opacity-50"
+            title="Download 120x120 mm (1701x1701 px @ 360 DPI) PNG masked to selected Inner/Outer diameters"
+          >
+            <Download className="h-3.5 w-3.5" />
+            {downloadingPng ? "Rendering..." : "Print PNG (120×120 mm)"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSavePngToCd}
+            disabled={savingCdPng}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-3 py-1 text-xs font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            title="Save 120x120 mm Print PNG additively into the first anime's lowest season cd/ folder"
+          >
+            <FolderOutput className="h-3.5 w-3.5" />
+            {savingCdPng ? "Saving PNG..." : "Save PNG to cd/"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSaveOverride}
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--bd-accent)] bg-[var(--bd-accent)] px-3 py-1 text-xs font-semibold text-white hover:bg-[var(--bd-accent-hover)] disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {savedNotice ? "Saved!" : saving ? "Saving..." : "Save Cover"}
+          </button>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-[536px_1fr] gap-4 items-start">
+      {cdPngNotice && (
+        <div
+          className="rounded-md border px-3 py-2 text-xs"
+          style={
+            cdPngNotice.error
+              ? { backgroundColor: "var(--err-bg)", borderColor: "var(--err-border)", color: "var(--err-ink)" }
+              : cdPngNotice.savedPath
+              ? { backgroundColor: "var(--ok-bg)", borderColor: "var(--ok-border)", color: "var(--ok-ink)" }
+              : { backgroundColor: "var(--warn-bg)", borderColor: "var(--warn-border)", color: "var(--warn-ink)" }
+          }
+        >
+          {cdPngNotice.error && <span>Could not save PNG to `cd/`: {cdPngNotice.error}</span>}
+          {cdPngNotice.savedPath && (
+            <span>
+              Saved Print PNG additively to <span className="font-mono">{cdPngNotice.savedPath}</span>
+            </span>
+          )}
+          {!cdPngNotice.error && cdPngNotice.warning && (
+            <span className={cdPngNotice.savedPath ? "block mt-1" : ""}>{cdPngNotice.warning}</span>
+          )}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(520px,56%)_1fr] 2xl:grid-cols-[minmax(640px,58%)_1fr] gap-4 items-start">
         {/* Left: Circular Disc Preview Canvas */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-2 flex flex-col items-center">
+        <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-3 flex flex-col items-center">
           <canvas
             ref={canvasRef}
             width={CANVAS_PX}
@@ -444,24 +905,140 @@ export function CoverEditorCanvas({
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}
             onMouseLeave={handleMouseUp}
-            className="w-full max-w-[520px] aspect-square cursor-move rounded-full border border-slate-700 shadow-2xl"
+            className="w-full max-w-[740px] aspect-square cursor-move rounded-full border border-[var(--border-strong)] shadow-lg"
           />
-          <p className="mt-2 text-[11px] text-slate-400">
-            1701×1701 Epson `DL` Space · Drag any background, logo, or text box to reposition
+          <p className="mt-2.5 text-[11px] text-[var(--ink-muted)] tabular-nums text-center">
+            Total Disc 120 × 120 mm (1701×1701 px) · Printable:{" "}
+            <strong className="text-[var(--ink-primary)]">
+              {activePreset ? `${activePreset.name} · ` : ""}Inner {cover.inner_diameter_mm} mm · Outer {cover.outer_diameter_mm} mm
+            </strong>
           </p>
         </div>
 
         {/* Right: Inspector Controls */}
-        <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-3.5">
+        <div className="space-y-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-3.5">
+          {/* Print Target Setting List (120 x 120 mm) */}
+          <div className="space-y-2 border-b border-[var(--border-hairline)] pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-xs font-bold text-[var(--ink-primary)]">
+                  Printing To — Setting List (120 × 120 mm)
+                </span>
+                <div className="text-[11px] text-[var(--ink-muted)]">
+                  Choose disc/label printable Inner & Outer diameter (mm)
+                </div>
+              </div>
+              <select
+                value={activePreset?.id ?? ""}
+                onChange={(e) => {
+                  const found = printPresets.find((p) => p.id === e.target.value);
+                  if (found) handleSelectPrintPreset(found);
+                }}
+                aria-label="Printing to media preset"
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-xs font-semibold text-[var(--ink-primary)]"
+              >
+                {printPresets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.inner_mm} / {p.outer_mm} mm)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="overflow-hidden rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] tabular-nums">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead className="bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-secondary)] border-b border-[var(--border-hairline)]">
+                  <tr>
+                    <th className="px-2.5 py-1.5 font-semibold">Name</th>
+                    <th className="px-2.5 py-1.5 font-semibold text-right">Inner</th>
+                    <th className="px-2.5 py-1.5 font-semibold text-right">Outer</th>
+                    <th className="px-2 py-1.5 font-semibold text-right">mm</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {printPresets.map((preset) => {
+                    const selected = activePreset?.id === preset.id;
+                    return (
+                      <tr
+                        key={preset.id}
+                        onClick={() => handleSelectPrintPreset(preset)}
+                        className={`cursor-pointer transition-colors ${
+                          selected
+                            ? "bg-[var(--dvd-tint)] text-[var(--dvd-ink)] font-semibold"
+                            : "hover:bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
+                        }`}
+                      >
+                        <td className="px-2.5 py-1.5">{preset.name}</td>
+                        <td className="px-2.5 py-1.5 text-right">{preset.inner_mm}</td>
+                        <td className="px-2.5 py-1.5 text-right">{preset.outer_mm}</td>
+                        <td className="px-2.5 py-1.5 text-right text-[10px] text-[var(--ink-muted)]">
+                          {selected ? "Active" : "mm"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex flex-wrap items-center gap-1.5 flex-1">
+                <input
+                  type="text"
+                  value={newPresetName}
+                  onChange={(e) => setNewPresetName(e.target.value)}
+                  placeholder="New target name..."
+                  className="w-32 flex-1 min-w-[110px] rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] text-[var(--ink-primary)]"
+                />
+                <input
+                  type="number"
+                  min={5}
+                  max={60}
+                  step={1}
+                  value={newPresetInner}
+                  onChange={(e) => setNewPresetInner(e.target.value)}
+                  title="Inner diameter (mm)"
+                  className="w-14 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-1.5 py-1 text-[11px] text-[var(--ink-primary)] tabular-nums"
+                />
+                <input
+                  type="number"
+                  min={70}
+                  max={120}
+                  step={1}
+                  value={newPresetOuter}
+                  onChange={(e) => setNewPresetOuter(e.target.value)}
+                  title="Outer diameter (mm)"
+                  className="w-16 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-1.5 py-1 text-[11px] text-[var(--ink-primary)] tabular-nums"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddPrintPreset}
+                  disabled={savingPresets || !newPresetName.trim()}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                >
+                  <Plus className="h-3 w-3" /> Add
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleDeleteSelectedPreset}
+                disabled={savingPresets || !activePreset || printPresets.length <= 1}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              >
+                <Trash2 className="h-3 w-3" /> Delete
+              </button>
+            </div>
+          </div>
           {/* Template Controls */}
-          <div className="space-y-2 border-b border-slate-800 pb-3">
+          <div className="space-y-2 border-b border-[var(--border-hairline)] pb-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-200">Epson Template</span>
+              <span className="text-xs font-bold text-[var(--ink-primary)]">Epson Template</span>
               {cover.template_id === "DL_007" && (
                 <button
                   type="button"
                   onClick={handleSwapSides}
-                  className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
                 >
                   <ArrowLeftRight className="h-3 w-3" /> Swap Left / Right
                 </button>
@@ -480,10 +1057,10 @@ export function CoverEditorCanvas({
                   type="button"
                   onClick={() => handleTemplateSwitch(tpl)}
                   disabled={tpl === "DL_007" && currentDisc.distinct_franchises.length < 2}
-                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
                     cover.template_id === tpl
-                      ? "bg-indigo-600 text-white"
-                      : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                      ? "bg-[var(--dvd-accent)] border-[var(--dvd-accent)] text-white"
+                      : "bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
                   } disabled:opacity-35`}
                 >
                   {label}
@@ -492,76 +1069,285 @@ export function CoverEditorCanvas({
             </div>
           </div>
 
-          {/* Selected Photo Scale */}
-          {activePhoto && (
-            <div className="space-y-1.5 rounded-lg border border-sky-500/30 bg-sky-950/20 p-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-sky-300">
-                  Selected: {activePhoto.slot_id} ({activePhoto.role})
-                </span>
-                <span className="text-slate-400">Scale {activePhoto.scale.toFixed(2)}x</span>
-              </div>
-              <input
-                type="range"
-                min={0.15}
-                max={4.5}
-                step={0.02}
-                value={activePhoto.scale}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value);
-                  onUpdateCover(currentDisc.disc_index, {
-                    ...cover,
-                    photos: cover.photos.map((p) =>
-                      p.slot_id === activePhoto.slot_id ? { ...p, scale: val } : p
-                    ),
-                  });
-                }}
-                className="w-full accent-sky-400"
-              />
+          {/* Disc Objects & Alignment (Center H / Center V + Photo Scale) */}
+          <div className="space-y-2 border-b border-[var(--border-hairline)] pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[var(--ink-primary)]">
+                Disc Objects & Alignment
+              </span>
+              <span className="text-[11px] text-[var(--ink-muted)]">
+                Click an object on canvas or below to center/resize
+              </span>
             </div>
-          )}
 
-          {/* Featured Anime Artwork Slots */}
-          <div className="space-y-2 border-b border-slate-800 pb-3">
-            <div className="text-xs font-semibold text-slate-200">Artwork Slots</div>
+            <div className="flex flex-wrap gap-1.5">
+              {cover.photos.map((p) => {
+                const isSel = selectedLayerId === p.slot_id;
+                const label =
+                  p.slot_id === "bd_badge"
+                    ? "BD Badge"
+                    : p.role === "background"
+                    ? `BG (${p.side})`
+                    : `Logo (${p.side})`;
+                return (
+                  <button
+                    key={p.slot_id}
+                    type="button"
+                    onClick={() => setSelectedLayerId(p.slot_id)}
+                    className={`rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                      isSel
+                        ? "border-[var(--bd-accent)] bg-[var(--bd-tint)] text-[var(--bd-ink)] font-semibold"
+                        : "border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+              {cover.messages.map((m) => {
+                const isSel = selectedLayerId === m.layer_id;
+                const preview =
+                  m.layer_id === "uncensored_u"
+                    ? "U (H)"
+                    : m.content.trim().slice(0, 18) || m.layer_id;
+                return (
+                  <button
+                    key={m.layer_id}
+                    type="button"
+                    onClick={() => setSelectedLayerId(m.layer_id)}
+                    className={`rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                      isSel
+                        ? "border-[var(--dvd-accent)] bg-[var(--dvd-tint)] text-[var(--dvd-ink)] font-semibold"
+                        : "border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    {preview}
+                  </button>
+                );
+              })}
+            </div>
+
+            {(activePhoto || activeText) && (
+              <div className="space-y-2 rounded-md border border-[var(--bd-border)] bg-[var(--bd-tint)] p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                  <span className="font-semibold text-[var(--bd-ink)]">
+                    Selected: {activePhoto ? activePhoto.slot_id : activeText!.layer_id}
+                  </span>
+                  <span className="text-[11px] text-[var(--ink-secondary)]">
+                    {activePhoto
+                      ? `Scale ${activePhoto.scale.toFixed(2)}x · X ${(
+                          (activePhoto.center[0] + 850.5) /
+                          14.175
+                        ).toFixed(1)}mm · Y ${(
+                          (activePhoto.center[1] + 850.5) /
+                          14.175
+                        ).toFixed(1)}mm`
+                      : `X ${((activeText!.center[0] + 850.5) / 14.175).toFixed(1)}mm · Y ${(
+                          (activeText!.center[1] + 850.5) /
+                          14.175
+                        ).toFixed(1)}mm`}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCenterLayer(
+                        activePhoto ? activePhoto.slot_id : activeText!.layer_id,
+                        "h"
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                    title="Center horizontally (X = 0)"
+                  >
+                    <AlignCenterHorizontal className="h-3.5 w-3.5" /> Center H
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCenterLayer(
+                        activePhoto ? activePhoto.slot_id : activeText!.layer_id,
+                        "v"
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+                    title="Center vertically (Y = 0)"
+                  >
+                    <AlignCenterVertical className="h-3.5 w-3.5" /> Center V
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCenterLayer(
+                        activePhoto ? activePhoto.slot_id : activeText!.layer_id,
+                        "both"
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                    title="Center both horizontally and vertically (0, 0)"
+                  >
+                    <Move className="h-3 w-3" /> Center Both
+                  </button>
+                </div>
+
+                {activePhoto && (
+                  <input
+                    type="range"
+                    min={0.05}
+                    max={4.5}
+                    step={0.01}
+                    value={activePhoto.scale}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      onUpdateCover(currentDisc.disc_index, {
+                        ...cover,
+                        photos: cover.photos.map((p) =>
+                          p.slot_id === activePhoto.slot_id ? { ...p, scale: val } : p
+                        ),
+                      });
+                    }}
+                    className="w-full"
+                  />
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Featured Anime Artwork Slots (+ Saved Variant Swapper) */}
+          <div className="space-y-2 border-b border-[var(--border-hairline)] pb-3">
+            <div className="text-xs font-bold text-[var(--ink-primary)]">Artwork Slots</div>
             {cover.featured_franchise_ids.map((fid) => {
               const fr = franchiseMap[fid];
               if (!fr) return null;
+              const discSegs = currentDisc.segments.filter((s) => s.franchise_id === fid);
+              const firstSeasonId = discSegs[0]?.season_id;
+              const matchedSeasons = fr.seasons.filter((s) =>
+                discSegs.some((seg) => seg.season_id === s.id)
+              );
+              const artSources = matchedSeasons.length > 0 ? matchedSeasons : fr.seasons;
+              const savedPosters = Array.from(
+                new Set(artSources.flatMap((s) => s.artwork.saved_posters))
+              );
+              const savedLogos = Array.from(
+                new Set(artSources.flatMap((s) => s.artwork.saved_logos))
+              );
+              const activeBgLayer = cover.photos.find(
+                (p) => p.franchise_id === fid && p.role === "background"
+              );
+              const activeLogoLayer = cover.photos.find(
+                (p) => p.franchise_id === fid && p.role === "logo"
+              );
+
               return (
                 <div
                   key={fid}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-2"
+                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-2 space-y-2"
                 >
-                  <span className="text-xs font-medium text-slate-200 truncate max-w-[200px]">
-                    {fr.primary_title}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => onOpenArtPicker(fr)}
-                      className="inline-flex items-center gap-1 rounded bg-indigo-600/20 border border-indigo-500/40 px-2 py-1 text-[11px] text-indigo-300 hover:bg-indigo-600/30"
-                    >
-                      <ImagePlus className="h-3 w-3" /> Fetch Art
-                    </button>
-                    <label className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-700 cursor-pointer">
-                      <Upload className="h-3 w-3" /> .jpg
-                      <input
-                        type="file"
-                        accept="image/jpeg,image/png,image/webp"
-                        className="hidden"
-                        onChange={(e) => handleCustomUpload(fid, "bg", e.target.files?.[0])}
-                      />
-                    </label>
-                    <label className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-700 cursor-pointer">
-                      <Upload className="h-3 w-3" /> .png
-                      <input
-                        type="file"
-                        accept="image/png"
-                        className="hidden"
-                        onChange={(e) => handleCustomUpload(fid, "logo", e.target.files?.[0])}
-                      />
-                    </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[var(--ink-primary)] truncate max-w-[200px]">
+                      {fr.primary_title}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onOpenArtPicker(fr, firstSeasonId)}
+                        className="inline-flex items-center gap-1 rounded border border-[var(--dvd-border)] bg-[var(--dvd-tint)] px-2 py-1 text-[11px] font-semibold text-[var(--dvd-ink)] hover:brightness-95"
+                      >
+                        <ImagePlus className="h-3 w-3" /> Fetch Art
+                      </button>
+                      <label className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] px-2 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer">
+                        <Upload className="h-3 w-3" /> .jpg
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          className="hidden"
+                          onChange={(e) =>
+                            handleCustomUpload(fid, "bg", e.target.files?.[0], firstSeasonId)
+                          }
+                        />
+                      </label>
+                      <label className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] px-2 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer">
+                        <Upload className="h-3 w-3" /> .png
+                        <input
+                          type="file"
+                          accept="image/png"
+                          className="hidden"
+                          onChange={(e) =>
+                            handleCustomUpload(fid, "logo", e.target.files?.[0], firstSeasonId)
+                          }
+                        />
+                      </label>
+                    </div>
                   </div>
+
+                  {/* Multi-variant quick switcher when >1 saved poster or logo */}
+                  {(savedPosters.length > 1 || savedLogos.length > 1) && (
+                    <div className="border-t border-[var(--border-hairline)] pt-1.5 space-y-1.5">
+                      {savedPosters.length > 1 && (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[10px] font-medium text-[var(--ink-muted)]">
+                            Saved Posters:
+                          </span>
+                          {savedPosters.map((vp, idx) => {
+                            const selected = activeBgLayer?.image_path === vp;
+                            return (
+                              <button
+                                key={vp}
+                                type="button"
+                                onClick={() => handleApplySavedVariant(fid, "background", vp)}
+                                className={`h-10 w-7 overflow-hidden rounded border ${
+                                  selected
+                                    ? "border-[var(--dvd-accent)] ring-2 ring-[var(--dvd-accent)]/40"
+                                    : "border-[var(--border-hairline)] opacity-80 hover:opacity-100"
+                                }`}
+                                title={`Use poster variant ${idx + 1}`}
+                              >
+                                <img
+                                  src={artImageUrl(fid, "bg", true, artCacheBust, {
+                                    variantPath: vp,
+                                  })}
+                                  alt={`Poster ${idx + 1}`}
+                                  className="h-full w-full object-cover"
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {savedLogos.length > 1 && (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[10px] font-medium text-[var(--ink-muted)]">
+                            Saved Logos:
+                          </span>
+                          {savedLogos.map((vp, idx) => {
+                            const selected = activeLogoLayer?.image_path === vp;
+                            return (
+                              <button
+                                key={vp}
+                                type="button"
+                                onClick={() => handleApplySavedVariant(fid, "logo", vp)}
+                                className={`checkerboard-bg h-8 px-1.5 overflow-hidden rounded border flex items-center ${
+                                  selected
+                                    ? "border-[var(--bd-accent)] ring-2 ring-[var(--bd-accent)]/40"
+                                    : "border-[var(--border-hairline)] opacity-85 hover:opacity-100"
+                                }`}
+                                title={`Use logo variant ${idx + 1}`}
+                              >
+                                <img
+                                  src={artImageUrl(fid, "logo", true, artCacheBust, {
+                                    variantPath: vp,
+                                  })}
+                                  alt={`Logo ${idx + 1}`}
+                                  className="h-6 w-auto max-w-[76px] object-contain"
+                                />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -570,20 +1356,20 @@ export function CoverEditorCanvas({
           {/* Text Layers Editor */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-200">
+              <span className="text-xs font-bold text-[var(--ink-primary)]">
                 Disc Label Text & Logo Color Matching
               </span>
               <button
                 type="button"
                 onClick={handleAddTextLayer}
-                className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
               >
                 <Plus className="h-3 w-3" /> Add Label
               </button>
             </div>
 
             {cover.messages.length === 0 ? (
-              <div className="text-xs text-slate-500">
+              <div className="text-xs text-[var(--ink-muted)]">
                 No extra label text needed for complete Season 1 disc (click Add Label to customize).
               </div>
             ) : (
@@ -606,15 +1392,31 @@ export function CoverEditorCanvas({
                 return (
                   <div
                     key={msg.layer_id}
-                    className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-2"
+                    className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] p-2.5 space-y-2"
                   >
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                       <input
                         type="text"
                         value={msg.content}
                         onChange={(e) => updateMsg({ content: e.target.value })}
-                        className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+                        className="flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] px-2 py-1 text-xs text-[var(--ink-primary)]"
                       />
+                      <button
+                        type="button"
+                        onClick={() => handleCenterLayer(msg.layer_id, "h")}
+                        className="rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                        title="Center horizontally"
+                      >
+                        <AlignCenterHorizontal className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCenterLayer(msg.layer_id, "v")}
+                        className="rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] p-1 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                        title="Center vertically"
+                      >
+                        <AlignCenterVertical className="h-3.5 w-3.5" />
+                      </button>
                       <button
                         type="button"
                         onClick={() =>
@@ -623,7 +1425,8 @@ export function CoverEditorCanvas({
                             messages: cover.messages.filter((m) => m.layer_id !== msg.layer_id),
                           })
                         }
-                        className="text-rose-400 hover:text-rose-300"
+                        className="p-1 hover:opacity-80"
+                        style={{ color: "var(--err-ink)" }}
                         title="Delete label"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -634,7 +1437,7 @@ export function CoverEditorCanvas({
                       <select
                         value={msg.font_name}
                         onChange={(e) => updateMsg({ font_name: e.target.value })}
-                        className="rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-slate-200"
+                        className="rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] px-1.5 py-1 text-[var(--ink-primary)]"
                       >
                         {["Pristina", "Georgia", "Arial", "Trebuchet MS", "Times New Roman"].map((f) => (
                           <option key={f} value={f}>
@@ -649,11 +1452,11 @@ export function CoverEditorCanvas({
                         max={64}
                         value={msg.font_size}
                         onChange={(e) => updateMsg({ font_size: Number(e.target.value) || 20 })}
-                        className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
+                        className="rounded border border-[var(--border-strong)] bg-[var(--bg-panel)] px-2 py-1 text-[var(--ink-primary)] tabular-nums"
                       />
 
                       <div className="flex items-center gap-2">
-                        <label className="flex items-center gap-1 text-slate-300">
+                        <label className="flex items-center gap-1 text-[var(--ink-secondary)]">
                           <input
                             type="checkbox"
                             checked={msg.bold}
@@ -661,7 +1464,7 @@ export function CoverEditorCanvas({
                           />
                           Bold
                         </label>
-                        <label className="flex items-center gap-1 text-slate-300">
+                        <label className="flex items-center gap-1 text-[var(--ink-secondary)]">
                           <input
                             type="checkbox"
                             checked={msg.outline}
@@ -673,34 +1476,34 @@ export function CoverEditorCanvas({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3 text-[11px]">
-                      <label className="flex items-center gap-1.5 text-slate-300">
+                      <label className="flex items-center gap-1.5 text-[var(--ink-secondary)]">
                         Fill
                         <input
                           type="color"
                           value={rgbaToHex(msg.color)}
                           onChange={(e) => updateMsg({ color: hexToRgba(e.target.value) })}
-                          className="h-5 w-7 rounded border border-slate-700 bg-transparent"
+                          className="h-5 w-7 rounded border border-[var(--border-strong)] bg-transparent"
                         />
                       </label>
-                      <label className="flex items-center gap-1.5 text-slate-300">
+                      <label className="flex items-center gap-1.5 text-[var(--ink-secondary)]">
                         Outline
                         <input
                           type="color"
                           value={rgbaToHex(msg.outline_color)}
                           onChange={(e) => updateMsg({ outline_color: hexToRgba(e.target.value) })}
-                          className="h-5 w-7 rounded border border-slate-700 bg-transparent"
+                          className="h-5 w-7 rounded border border-[var(--border-strong)] bg-transparent"
                         />
                       </label>
 
                       {sideSwatches.length > 0 && (
                         <div className="flex items-center gap-1 ml-auto">
-                          <span className="text-[10px] text-slate-400">Logo palette:</span>
+                          <span className="text-[10px] text-[var(--ink-muted)]">Logo palette:</span>
                           {sideSwatches.map((sw, idx) => (
                             <button
                               key={idx}
                               type="button"
                               onClick={() => updateMsg({ color: sw })}
-                              className="h-4 w-4 rounded-full border border-white/30"
+                              className="h-4 w-4 rounded-full border border-[var(--border-strong)]"
                               style={{ backgroundColor: rgbaToCss(sw) }}
                               title="Apply swatch as text fill"
                             />

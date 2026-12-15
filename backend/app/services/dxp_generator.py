@@ -85,7 +85,9 @@ def _emit_flat_segment(
         folder_name = f"{folder_name} ({seg.kind})"
     used_dir_names.add(folder_name)
 
-    win_dir = to_windows_path(seg.season_container_dir, container_root, windows_root)
+    seg_c_root = seg.source_container_root or container_root
+    seg_w_root = seg.source_windows_root or windows_root
+    win_dir = to_windows_path(seg.season_container_dir, seg_c_root, seg_w_root)
     dir_date = seg.season_mtime or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines.append(
         f'      <dir name="{_xml_attr(folder_name)}" '
@@ -94,7 +96,7 @@ def _emit_flat_segment(
         f'hidden="0" date="{_xml_attr(dir_date)}">'
     )
     for ep in seg.episodes:
-        win_file = to_windows_path(ep.container_path, container_root, windows_root)
+        win_file = to_windows_path(ep.container_path, seg_c_root, seg_w_root)
         lines.append(
             f'        <file name="{_xml_attr(ep.filename)}" '
             f'path="{_xml_attr(win_file)}" '
@@ -112,7 +114,9 @@ def _emit_nested_segment(
     """Preserve nested release subfolders verbatim when flatten_release_subfolders is False."""
     season_rel = seg.season_relative_dir.replace("\\", "/").strip("/")
     season_folder = seg.season_folder_name
-    win_season_dir = to_windows_path(seg.season_container_dir, container_root, windows_root)
+    seg_c_root = seg.source_container_root or container_root
+    seg_w_root = seg.source_windows_root or windows_root
+    win_season_dir = to_windows_path(seg.season_container_dir, seg_c_root, seg_w_root)
     dir_date = seg.season_mtime or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     # Build relative tree under season_folder
@@ -138,7 +142,7 @@ def _emit_nested_segment(
             f'hidden="0" date="{_xml_attr(dir_date)}">'
         )
         for ep in node["__files__"]:
-            win_file = to_windows_path(ep.container_path, container_root, windows_root)
+            win_file = to_windows_path(ep.container_path, seg_c_root, seg_w_root)
             lines.append(
                 f'{pad}  <file name="{_xml_attr(ep.filename)}" '
                 f'path="{_xml_attr(win_file)}" '

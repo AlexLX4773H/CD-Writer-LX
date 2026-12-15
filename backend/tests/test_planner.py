@@ -1,6 +1,6 @@
 from app.db.store import AppSettings
 from app.models.library import AnimeFranchise, EpisodeItem, LibraryIndex, SeasonEntry
-from app.services.planner import compute_burn_plan, suggest_combos
+from app.services.planner import compute_burn_plan, recommend_content_for_discs, suggest_combos
 
 
 def _make_ep(sid: str, num: int, size_bytes: int) -> EpisodeItem:
@@ -161,3 +161,48 @@ def test_unfittable_episode_warning_and_combo_suggestions():
     combos = suggest_combos(lib2, ["c1_s1"], settings)
     assert combos[0].discs == ["DVD", "CD"]
     assert combos[0].label == "1 DVD + 1 CD"
+
+
+def test_recommend_content_for_discs_full_and_top_up():
+    settings = AppSettings()
+    # DVD capacity = 4.62 GB
+    fa = _make_franchise("a", "Show A", [(1, 6, 400_000_000)])   # 2.4 GB
+    fb = _make_franchise("b", "Show B", [(1, 5, 420_000_000)])   # 2.1 GB -> A+B = 4.5 GB (97.4% of DVD!)
+    fc = _make_franchise("c", "Show C", [(1, 10, 500_000_000)])  # 5.0 GB -> too big for 1 DVD
+    fd = _make_franchise("d", "Show D", [(1, 2, 100_000_000)])   # 0.2 GB
+    lib = _build_lib([fa, fb, fc, fd])
+
+    recs = recommend_content_for_discs(lib, ["DVD"], settings)
+    assert len(recs) >= 1
+    top = recs[0]
+    assert top.total_bytes <= 4_620_000_000
+    assert top.fill_percent >= 90.0
+    assert "Show C" not in top.franchise_names
+    # Verify exact zero-overflow when fed into compute_burn_plan
+    verified = compute_burn_plan(lib, top.selected_season_ids, ["DVD"], settings)
+    assert verified.overflow_bytes == 0
+
+    # Top-up mode when Show A is already selected
+    top_ups = recommend_content_for_discs(lib, ["DVD"], settings, already_selected_season_ids=["a_s1"])
+    assert len(top_ups) >= 1
+    assert "a_s1" in top_ups[0].selected_season_ids
+    assert "b_s1" in top_ups[0].added_season_ids
+
+
+def test_adding_empty_trailing_disc_refreshes_fitting_suggestions():
+    settings = AppSettings()
+    # Selected show uses 3.2 GB of Disc 1 (1.42 GB left on Disc 1).
+    f_sel = _make_franchise("sel", "Selected Show", [(1, 8, 400_000_000)])     # 3.2 GB
+    # Candidate show is 4.8 GB (12 * 400 MB): does NOT fit on 1 DVD alone, DOES fit when Disc 2 (DVD) is added!
+    f_big = _make_franchise("big", "Big Fitting Show", [(1, 12, 400_000_000)])  # 4.8 GB
+    lib = _build_lib([f_sel, f_big])
+
+    plan_1 = compute_burn_plan(lib, ["sel_s1"], ["DVD"], settings)
+    assert plan_1.last_disc_remaining_bytes == 1_420_000_000
+    assert "big" not in plan_1.fitting_franchise_ids
+
+    # Adding a second DVD increases tail remaining space to 1.42 GB + 4.62 GB = 6.04 GB and includes Big Fitting Show!
+    plan_2 = compute_burn_plan(lib, ["sel_s1"], ["DVD", "DVD"], settings)
+    assert plan_2.last_disc_remaining_bytes == 1_420_000_000 + 4_620_000_000
+    assert "big" in plan_2.fitting_franchise_ids
+    assert any(s.target_id == "big" for s in plan_2.unselected_fitting_suggestions)

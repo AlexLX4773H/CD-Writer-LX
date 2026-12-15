@@ -2,29 +2,189 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Custom sleek dark scrollbar */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+:root {
+  color-scheme: light;
+  --in-oklab: ;
+
+  /* Brushed CD-Silver Workstation Chassis */
+  --bg-canvas: #e5e8ee;
+  --bg-panel: #f5f7fa;
+  --bg-card: #ffffff;
+  --bg-subtle: #ebeff5;
+  --bg-hover: #dfe5ee;
+  --border-hairline: #c4ccd9;
+  --border-strong: #9aa5b8;
+
+  --ink-primary: #121722;
+  --ink-secondary: #3e4a5c;
+  --ink-muted: #5a6679;
+
+  /* Optical Disc Recording Surfaces */
+  --cd-bg: #dde2ea;
+  --cd-border: #8692a4;
+  --cd-ink: #1b222e;
+  --cd-bar: #6b7688;
+
+  --dvd-accent: #572b8f;
+  --dvd-accent-hover: #462175;
+  --dvd-tint: #f0eaf9;
+  --dvd-border: #a789d4;
+  --dvd-ink: #3c1969;
+
+  --bd-accent: #194d9c;
+  --bd-accent-hover: #133d7d;
+  --bd-tint: #e7effb;
+  --bd-border: #83a8e2;
+  --bd-ink: #10336b;
+
+  /* Status Semantics */
+  --ok-bg: #e7f6ee;
+  --ok-border: #6cb991;
+  --ok-ink: #115434;
+  --warn-bg: #fef5e6;
+  --warn-border: #d99b38;
+  --warn-ink: #734406;
+  --err-bg: #fdebec;
+  --err-border: #df7780;
+  --err-ink: #821722;
+
+  --scrollbar-track: #dde2ea;
+  --scrollbar-thumb: #7b8698;
+  accent-color: var(--dvd-accent);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
-::-webkit-scrollbar-track {
-  background: #0f172a;
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: #12151d;
+  --bg-panel: #191d28;
+  --bg-card: #202533;
+  --bg-subtle: #262c3d;
+  --bg-hover: #2d3448;
+  --border-hairline: #374055;
+  --border-strong: #53607c;
+
+  --ink-primary: #eff2f7;
+  --ink-secondary: #b7c2d0;
+  --ink-muted: #8c98aa;
+
+  --cd-bg: #2a3140;
+  --cd-border: #8e9aac;
+  --cd-ink: #e5eaf2;
+  --cd-bar: #a9b4c4;
+
+  --dvd-accent: #8458c4;
+  --dvd-accent-hover: #976ed4;
+  --dvd-tint: #2a1d3f;
+  --dvd-border: #764eb3;
+  --dvd-ink: #e2d3f8;
+
+  --bd-accent: #3d77d4;
+  --bd-accent-hover: #538be6;
+  --bd-tint: #172947;
+  --bd-border: #3d6cb8;
+  --bd-ink: #cde0fc;
+
+  --ok-bg: #132d21;
+  --ok-border: #2e7d57;
+  --ok-ink: #8ce0b3;
+  --warn-bg: #32240f;
+  --warn-border: #a8711c;
+  --warn-ink: #f7c774;
+  --err-bg: #36161b;
+  --err-border: #a8424d;
+  --err-ink: #f9a5ad;
+
+  --scrollbar-track: #181c26;
+  --scrollbar-thumb: #69768d;
+  accent-color: var(--bd-accent);
 }
-::-webkit-scrollbar-thumb {
-  background: #334155;
-  border-radius: 4px;
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root {
+    --in-oklab: in oklab;
+  }
 }
-::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+}
+
+::selection {
+  background-color: color-mix(in oklab, var(--dvd-accent) 26%, transparent);
+  color: var(--ink-primary);
+}
+
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 12px;
+    height: 12px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle brushed optical-disc sheen reserved for disc surface badges & brand disc icon */
+.disc-sheen-cd {
+  background: linear-gradient(135deg var(--in-oklab), #eef1f6 0%, #cfd6e1 52%, #e6eaf0 100%);
+  color: #161c26;
+  border-color: #828e9f;
+}
+
+.disc-sheen-dvd {
+  background: linear-gradient(135deg var(--in-oklab), #6738a6 0%, #4a227d 55%, #5e3199 100%);
+  color: #ffffff;
+  border-color: #3a1964;
+}
+
+.disc-sheen-bd {
+  background: linear-gradient(135deg var(--in-oklab), #235db8 0%, #153e82 55%, #1c50a3 100%);
+  color: #ffffff;
+  border-color: #103269;
+}
+
+.optical-emblem {
+  background: conic-gradient(
+    from 25deg,
+    #d6dce6 0deg,
+    #f2f5f9 55deg,
+    #82a2dc 120deg,
+    #8860bd 195deg,
+    #d8dee8 265deg,
+    #f4f6fa 320deg,
+    #d6dce6 360deg
+  );
 }
 
 .checkerboard-bg {
-  background-color: #1e293b;
+  background-color: var(--bg-subtle);
   background-image:
-    linear-gradient(45deg, #334155 25%, transparent 25%),
-    linear-gradient(-45deg, #334155 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #334155 75%),
-    linear-gradient(-45deg, transparent 75%, #334155 75%);
+    linear-gradient(45deg, var(--border-hairline) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--border-hairline) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--border-hairline) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--border-hairline) 75%);
   background-size: 16px 16px;
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+@media (forced-colors: active) {
+  .disc-sheen-cd,
+  .disc-sheen-dvd,
+  .disc-sheen-bd,
+  .optical-emblem {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+  }
 }

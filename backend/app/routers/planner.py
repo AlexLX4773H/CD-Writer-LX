@@ -5,8 +5,8 @@ from pydantic import BaseModel, Field
 
 from app.config import MediaType
 from app.deps import AppContainer, get_container
-from app.models.planner import BurnPlan, ComboSuggestion
-from app.services.planner import compute_burn_plan, suggest_combos
+from app.models.planner import BurnPlan, ComboSuggestion, RecommendedCompilation
+from app.services.planner import compute_burn_plan, recommend_content_for_discs, suggest_combos
 
 router = APIRouter(prefix="/api/plan", tags=["planner"])
 
@@ -21,6 +21,12 @@ class ComputePlanRequest(BaseModel):
 
 class SuggestCombosRequest(BaseModel):
     selected_season_ids: list[str] = Field(default_factory=list)
+
+
+class RecommendContentRequest(BaseModel):
+    discs: list[MediaType] = Field(default_factory=lambda: ["DVD"])
+    selected_season_ids: list[str] = Field(default_factory=list)
+    allow_partial_franchise_seasons: bool = False
 
 
 @router.post("/compute", response_model=BurnPlan)
@@ -55,3 +61,19 @@ def suggest_disc_combos(
     lib = container.get_library(force_scan=False)
     settings = container.store.get_settings()
     return suggest_combos(lib, payload.selected_season_ids, settings)
+
+
+@router.post("/recommend-content", response_model=list[RecommendedCompilation])
+def recommend_disc_content(
+    payload: RecommendContentRequest,
+    container: AppContainer = Depends(get_container),
+) -> list[RecommendedCompilation]:
+    lib = container.get_library(force_scan=False)
+    settings = container.store.get_settings()
+    return recommend_content_for_discs(
+        library=lib,
+        discs=payload.discs,
+        settings=settings,
+        already_selected_season_ids=payload.selected_season_ids,
+        allow_partial_franchise_seasons=payload.allow_partial_franchise_seasons,
+    )

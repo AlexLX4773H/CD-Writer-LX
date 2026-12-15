@@ -200,3 +200,83 @@ def test_artwork_fetcher_fanart_tmdb_waterfall_and_additive_cd_write(tmp_path: P
             assert (season_dir / "cd" / "dandadan.png").is_file()
 
     asyncio.run(run())
+
+
+def test_artwork_fetcher_per_season_and_multiple_variants(tmp_path: Path):
+    cfg = tmp_path / "config"
+    anime_root = tmp_path / "anime"
+    s2_dir = anime_root / "Dandadan Season 2"
+    s2_dir.mkdir(parents=True)
+    store = AppStore(cfg / "app.db")
+
+    jpg1 = _jpg_bytes()
+    jpg2 = _jpg_bytes()
+    png1 = _png_bytes()
+    png2 = _png_bytes()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://img.example/s2_p1.jpg":
+            return httpx.Response(200, content=jpg1)
+        if url == "https://img.example/s2_p2.jpg":
+            return httpx.Response(200, content=jpg2)
+        if url == "https://img.example/s2_l1.png":
+            return httpx.Response(200, content=png1)
+        if url == "https://img.example/s2_l2.png":
+            return httpx.Response(200, content=png2)
+        return httpx.Response(404)
+
+    fr = AnimeFranchise(
+        id="fr_dandadan",
+        primary_title="Dandadan",
+        display_name="Dandadan",
+        seasons=[
+            SeasonEntry(
+                id="sn_1",
+                franchise_id="fr_dandadan",
+                bucket="Root",
+                folder_name="Dandadan",
+                relative_dir="Dandadan",
+                container_dir=str(anime_root / "Dandadan"),
+                primary_title="Dandadan",
+                season_number=1,
+                kind="season",
+            ),
+            SeasonEntry(
+                id="sn_2",
+                franchise_id="fr_dandadan",
+                bucket="Root",
+                folder_name="Dandadan Season 2",
+                relative_dir="Dandadan Season 2",
+                container_dir=str(s2_dir),
+                primary_title="Dandadan",
+                season_number=2,
+                kind="season",
+            ),
+        ],
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
+            info, warnings = await fetcher.download_and_save_artwork(
+                franchise=fr,
+                settings=AppSettings(save_fetched_art_to_cd_folder=True),
+                season_id="sn_2",
+                poster_urls=["https://img.example/s2_p1.jpg", "https://img.example/s2_p2.jpg"],
+                logo_urls=["https://img.example/s2_l1.png", "https://img.example/s2_l2.png"],
+                provider="tmdb",
+            )
+            assert not warnings
+            s2_cache = cfg / "artwork" / "fr_dandadan" / "seasons" / "sn_2"
+            assert (s2_cache / "poster.jpg").is_file()
+            assert (s2_cache / "poster_2.jpg").is_file()
+            assert (s2_cache / "logo.png").is_file()
+            assert (s2_cache / "logo_2.png").is_file()
+            assert len(info.saved_posters) == 2
+            assert len(info.saved_logos) == 2
+            assert info.scope == "season"
+            assert (s2_dir / "cd" / "dandadan-s2.jpg").is_file()
+            assert (s2_dir / "cd" / "dandadan-s2_2.jpg").is_file()
+
+    asyncio.run(run())

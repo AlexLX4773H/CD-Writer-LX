@@ -15,6 +15,8 @@ class DiscSegment(BaseModel):
     season_folder_name: str
     season_relative_dir: str
     season_container_dir: str
+    source_container_root: str = ""
+    source_windows_root: str = ""
     season_mtime: str
     season_number: int
     kind: Literal["season", "movie", "ova", "special"]
@@ -23,6 +25,7 @@ class DiscSegment(BaseModel):
     is_partial_season: bool = False
     ep_start: float
     ep_end: float
+    is_uncensored: bool = False
 
 
 class PlannedDisc(BaseModel):
@@ -35,6 +38,7 @@ class PlannedDisc(BaseModel):
     segments: list[DiscSegment] = Field(default_factory=list)
     distinct_franchises: list[str] = Field(default_factory=list)
     suggested_label_text: dict[str, str | None] = Field(default_factory=dict)
+    has_uncensored: bool = False
 
 
 class UnselectedSuggestion(BaseModel):
@@ -54,6 +58,22 @@ class ComboSuggestion(BaseModel):
     fits_all: bool
 
 
+class RecommendedCompilation(BaseModel):
+    id: str
+    title: str
+    selected_season_ids: list[str] = Field(default_factory=list)
+    added_season_ids: list[str] = Field(default_factory=list)
+    franchise_names: list[str] = Field(default_factory=list)
+    total_bytes: int
+    added_bytes: int
+    total_capacity_bytes: int
+    fill_percent: float
+    remaining_bytes: int
+    disc_count_used: int
+    strategy: Literal["max_fill", "top_up", "clean_cover", "compact_pack"]
+    notes: list[str] = Field(default_factory=list)
+
+
 class BurnPlan(BaseModel):
     plan_id: str
     discs: list[PlannedDisc] = Field(default_factory=list)
@@ -67,4 +87,6 @@ class BurnPlan(BaseModel):
     rest_of_library_bytes: int = 0
     partial_franchise_remaining_bytes: dict[str, int] = Field(default_factory=dict)
     unselected_fitting_suggestions: list[UnselectedSuggestion] = Field(default_factory=list)
+    fitting_franchise_ids: list[str] = Field(default_factory=list)
+    fitting_season_ids: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

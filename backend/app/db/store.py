@@ -9,13 +9,33 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.config import MEDIA_SPECS, MediaType, get_env_api_keys, get_windows_host_root
-from app.models.cover import CoverConfig
-from app.models.library import ExternalIds, LibraryIndex
+from app.config import (
+    MEDIA_SPECS,
+    MediaType,
+    get_env_anime_roots,
+    get_env_api_keys,
+    get_windows_host_root,
+)
+from app.models.cover import CoverConfig, PrintMediaPreset
+from app.models.library import AnimeRootMapping, ExternalIds, LibraryIndex
+
+
+def _default_anime_roots() -> list[AnimeRootMapping]:
+    return [AnimeRootMapping.model_validate(item) for item in get_env_anime_roots()]
+
+
+def _default_print_presets() -> list[PrintMediaPreset]:
+    return [
+        PrintMediaPreset(id="hp_dvd", name="Hp DVD", inner_mm=23.0, outer_mm=118.0, media_type="DVD"),
+        PrintMediaPreset(id="sticker_label", name="Sticker Label", inner_mm=20.0, outer_mm=118.0, media_type="ANY"),
+        PrintMediaPreset(id="verb_bd", name="Verb BD", inner_mm=22.0, outer_mm=118.0, media_type="BD"),
+        PrintMediaPreset(id="verb_cd", name="Verb CD", inner_mm=23.0, outer_mm=118.0, media_type="CD"),
+    ]
 
 
 class AppSettings(BaseModel):
     windows_host_root: str = Field(default_factory=get_windows_host_root)
+    anime_roots: list[AnimeRootMapping] = Field(default_factory=_default_anime_roots)
     media_capacities: dict[MediaType, int] = Field(
         default_factory=lambda: {
             "CD": MEDIA_SPECS["CD"].default_usable_bytes,
@@ -28,6 +48,11 @@ class AppSettings(BaseModel):
     avoid_orphan_single_episode: bool = True
     default_font: str = "Pristina"
     save_fetched_art_to_cd_folder: bool = False
+    save_exports_to_cd_folder: bool = False
+    per_season_artwork: bool = False
+    save_multiple_art_variants: bool = False
+    print_presets: list[PrintMediaPreset] = Field(default_factory=_default_print_presets)
+    default_print_preset_id: str | None = None
     fanart_tv_api_key: str = ""
     fanart_tv_client_key: str = ""
     tmdb_api_key: str = ""
@@ -40,6 +65,7 @@ class AppSettings(BaseModel):
 
 class SettingsPublicResponse(BaseModel):
     windows_host_root: str
+    anime_roots: list[AnimeRootMapping]
     media_capacities: dict[MediaType, int]
     effective_capacities: dict[MediaType, int]
     safety_margin_percent: float
@@ -47,6 +73,11 @@ class SettingsPublicResponse(BaseModel):
     avoid_orphan_single_episode: bool
     default_font: str
     save_fetched_art_to_cd_folder: bool
+    save_exports_to_cd_folder: bool
+    per_season_artwork: bool
+    save_multiple_art_variants: bool
+    print_presets: list[PrintMediaPreset]
+    default_print_preset_id: str | None = None
     has_fanart_tv_api_key: bool
     has_fanart_tv_client_key: bool
     has_tmdb_api_key: bool
@@ -57,12 +88,18 @@ class SettingsPublicResponse(BaseModel):
 
 class SettingsUpdateRequest(BaseModel):
     windows_host_root: str | None = None
+    anime_roots: list[AnimeRootMapping] | None = None
     media_capacities: dict[MediaType, int] | None = None
     safety_margin_percent: float | None = None
     flatten_release_subfolders: bool | None = None
     avoid_orphan_single_episode: bool | None = None
     default_font: str | None = None
     save_fetched_art_to_cd_folder: bool | None = None
+    save_exports_to_cd_folder: bool | None = None
+    per_season_artwork: bool | None = None
+    save_multiple_art_variants: bool | None = None
+    print_presets: list[PrintMediaPreset] | None = None
+    default_print_preset_id: str | None = None
     fanart_tv_api_key: str | None = None
     fanart_tv_client_key: str | None = None
     tmdb_api_key: str | None = None
@@ -124,6 +161,14 @@ class AppStore:
                 """
             )
 
+    def has_custom_anime_roots(self) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM settings WHERE key = 'app_settings'").fetchone()
+            if not row:
+                return False
+            stored = json.loads(row["value_json"])
+            return bool(stored.get("_custom_anime_roots"))
+
     def get_settings(self) -> AppSettings:
         env_keys = get_env_api_keys()
         default = AppSettings(
@@ -138,9 +183,17 @@ class AppStore:
             stored = json.loads(row["value_json"])
             merged = default.model_dump()
             for k, v in stored.items():
+                if k == "_custom_anime_roots":
+                    continue
                 if k in {"fanart_tv_api_key", "fanart_tv_client_key", "tmdb_api_key"}:
                     # Prefer explicit non-empty DB value; fallback to env
                     if v:
+                        merged[k] = v
+                elif k == "anime_roots":
+                    if isinstance(v, list) and len(v) > 0:
+                        merged[k] = v
+                elif k == "print_presets":
+                    if isinstance(v, list) and len(v) > 0:
                         merged[k] = v
                 else:
                     merged[k] = v
@@ -150,6 +203,7 @@ class AppStore:
         s = self.get_settings()
         return SettingsPublicResponse(
             windows_host_root=s.windows_host_root,
+            anime_roots=s.anime_roots,
             media_capacities=s.media_capacities,
             effective_capacities={
                 "CD": s.effective_capacity_bytes("CD"),
@@ -161,6 +215,11 @@ class AppStore:
             avoid_orphan_single_episode=s.avoid_orphan_single_episode,
             default_font=s.default_font,
             save_fetched_art_to_cd_folder=s.save_fetched_art_to_cd_folder,
+            save_exports_to_cd_folder=s.save_exports_to_cd_folder,
+            per_season_artwork=s.per_season_artwork,
+            save_multiple_art_variants=s.save_multiple_art_variants,
+            print_presets=s.print_presets,
+            default_print_preset_id=s.default_print_preset_id,
             has_fanart_tv_api_key=bool(s.fanart_tv_api_key),
             has_fanart_tv_client_key=bool(s.fanart_tv_client_key),
             has_tmdb_api_key=bool(s.tmdb_api_key),
@@ -171,6 +230,7 @@ class AppStore:
 
     def update_settings(self, update: SettingsUpdateRequest) -> AppSettings:
         current = self.get_settings()
+        was_custom_roots = self.has_custom_anime_roots()
         data = current.model_dump()
         patch = update.model_dump(exclude_unset=True)
         for key, value in patch.items():
@@ -182,11 +242,63 @@ class AppStore:
                     if media_code in ("CD", "DVD", "BD") and int(cap) > 0:
                         merged_caps[media_code] = int(cap)
                 data["media_capacities"] = merged_caps
+            elif key == "anime_roots":
+                cleaned_roots: list[dict[str, Any]] = []
+                for idx, item in enumerate(value, start=1):
+                    cpath = str(item.get("container_path") or "").strip()
+                    if not cpath:
+                        continue
+                    wpath = str(item.get("windows_host_root") or cpath).strip()
+                    rid = str(item.get("id") or f"root_{idx}").strip()
+                    rlabel = str(item.get("label") or (f"Primary" if idx == 1 else f"Folder {idx}")).strip()
+                    cleaned_roots.append(
+                        {
+                            "id": rid,
+                            "label": rlabel,
+                            "container_path": cpath,
+                            "windows_host_root": wpath,
+                            "enabled": bool(item.get("enabled", True)),
+                        }
+                    )
+                if cleaned_roots:
+                    data["anime_roots"] = cleaned_roots
+                    if "windows_host_root" not in patch:
+                        data["windows_host_root"] = cleaned_roots[0]["windows_host_root"]
+            elif key == "print_presets":
+                cleaned_presets: list[dict[str, Any]] = []
+                for idx, item in enumerate(value, start=1):
+                    name = str(item.get("name") or "").strip()
+                    if not name:
+                        continue
+                    inner_mm = max(5.0, min(60.0, float(item.get("inner_mm", 23.0))))
+                    outer_mm = max(70.0, min(120.0, float(item.get("outer_mm", 118.0))))
+                    if outer_mm <= inner_mm:
+                        outer_mm = min(120.0, inner_mm + 20.0)
+                    mtype = str(item.get("media_type") or "ANY").upper()
+                    if mtype not in {"CD", "DVD", "BD", "ANY"}:
+                        mtype = "ANY"
+                    cleaned_presets.append(
+                        {
+                            "id": str(item.get("id") or f"preset_{idx}").strip(),
+                            "name": name,
+                            "inner_mm": round(inner_mm, 1),
+                            "outer_mm": round(outer_mm, 1),
+                            "media_type": mtype,
+                        }
+                    )
+                if cleaned_presets:
+                    data["print_presets"] = cleaned_presets
             elif key in {"fanart_tv_api_key", "fanart_tv_client_key", "tmdb_api_key"}:
                 data[key] = str(value).strip()
             else:
                 data[key] = value
+
+        if "windows_host_root" in patch and "anime_roots" not in patch and data.get("anime_roots"):
+            data["anime_roots"][0]["windows_host_root"] = data["windows_host_root"]
+
         updated = AppSettings.model_validate(data)
+        payload_dict = updated.model_dump()
+        payload_dict["_custom_anime_roots"] = was_custom_roots or ("anime_roots" in patch)
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -196,7 +308,7 @@ class AppStore:
                     value_json = excluded.value_json,
                     updated_at = excluded.updated_at
                 """,
-                (updated.model_dump_json(), _utc_now_iso()),
+                (json.dumps(payload_dict), _utc_now_iso()),
             )
         return updated
 

@@ -37,33 +37,35 @@ def serve_artwork_image(
     kind: Literal["bg", "logo"] = Query(...),
     franchise_id: str | None = Query(default=None),
     season_id: str | None = Query(default=None),
+    variant_path: str | None = Query(default=None),
     thumb: bool = Query(default=False),
     container: AppContainer = Depends(get_container),
 ) -> Response:
     lib = container.get_library(force_scan=False)
-    target_path_str: str | None = None
+    target_path_str: str | None = variant_path
 
-    for fr in lib.franchises:
-        if franchise_id and fr.id != franchise_id and not season_id:
-            continue
-        for s in fr.seasons:
-            if season_id and s.id != season_id:
+    if not target_path_str:
+        for fr in lib.franchises:
+            if franchise_id and fr.id != franchise_id and not season_id:
                 continue
-            if franchise_id and fr.id != franchise_id:
-                continue
-            candidate = s.artwork.background_jpg if kind == "bg" else s.artwork.logo_png
-            if candidate:
-                target_path_str = candidate
+            for s in fr.seasons:
+                if season_id and s.id != season_id:
+                    continue
+                if franchise_id and fr.id != franchise_id:
+                    continue
+                candidate = s.artwork.background_jpg if kind == "bg" else s.artwork.logo_png
+                if candidate:
+                    target_path_str = candidate
+                    break
+            if target_path_str:
                 break
-        if target_path_str:
-            break
 
     if not target_path_str:
         raise HTTPException(status_code=404, detail="Artwork not found")
 
     file_path = Path(target_path_str).resolve()
     allowed_roots = [
-        container.anime_root,
+        *container.get_allowed_anime_roots(),
         container.config_root / "artwork",
         container.config_root / "custom_art",
     ]
@@ -93,6 +95,7 @@ def serve_artwork_image(
 async def upload_custom_artwork(
     franchise_id: str,
     kind: Literal["bg", "logo"] = Form(...),
+    season_id: str | None = Form(default=None),
     file: UploadFile = File(...),
     container: AppContainer = Depends(get_container),
 ) -> ArtworkInfo:
@@ -102,7 +105,11 @@ async def upload_custom_artwork(
         raise HTTPException(status_code=404, detail="Franchise not found")
 
     raw = await file.read()
-    custom_dir = container.config_root / "custom_art" / franchise_id
+    custom_dir = (
+        (container.config_root / "custom_art" / franchise_id / "seasons" / season_id)
+        if season_id
+        else (container.config_root / "custom_art" / franchise_id)
+    )
     custom_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -117,5 +124,9 @@ async def upload_custom_artwork(
     refreshed = container.get_library(force_scan=True)
     updated_fr = next((f for f in refreshed.franchises if f.id == franchise_id), None)
     if updated_fr and updated_fr.seasons:
+        if season_id:
+            match_s = next((s for s in updated_fr.seasons if s.id == season_id), None)
+            if match_s:
+                return match_s.artwork
         return updated_fr.seasons[0].artwork
     return ArtworkInfo()

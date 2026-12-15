@@ -1,12 +1,15 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  FolderTree,
   Image as ImageIcon,
   Search,
-  Sparkles,
   Square,
 } from "lucide-react";
 import type { AnimeFranchise, LibraryIndex } from "../types";
@@ -17,29 +20,76 @@ interface LibrarySidebarProps {
   library: LibraryIndex | null;
   selectedSeasonIds: Set<string>;
   lastDiscRemainingBytes: number;
+  fittingFranchiseIds?: string[];
+  fittingSeasonIds?: string[];
   artCacheBust: number;
   onToggleSeason: (seasonId: string) => void;
   onToggleFranchise: (franchise: AnimeFranchise) => void;
   onClearSelection: () => void;
-  onOpenArtPicker: (franchise: AnimeFranchise) => void;
+  onOpenArtPicker: (franchise: AnimeFranchise, seasonId?: string) => void;
+  onSortedOrderChange?: (franchiseIds: string[]) => void;
 }
 
 type ArtFilter = "all" | "has_art" | "missing_art" | "fits";
+type SortField = "name" | "size" | "episodes" | "seasons" | "art";
+type SortDir = "asc" | "desc";
+
+const SORT_STORAGE_KEY = "cdwriter_library_sort_v1";
+
+function loadSavedSort(): { sortBy: SortField; sortDir: SortDir } {
+  try {
+    const raw = localStorage.getItem(SORT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (
+        ["name", "size", "episodes", "seasons", "art"].includes(parsed.sortBy) &&
+        ["asc", "desc"].includes(parsed.sortDir)
+      ) {
+        return { sortBy: parsed.sortBy, sortDir: parsed.sortDir };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { sortBy: "name", sortDir: "asc" };
+}
 
 export function LibrarySidebar({
   library,
   selectedSeasonIds,
   lastDiscRemainingBytes,
+  fittingFranchiseIds,
+  fittingSeasonIds,
   artCacheBust,
   onToggleSeason,
   onToggleFranchise,
   onClearSelection,
   onOpenArtPicker,
+  onSortedOrderChange,
 }: LibrarySidebarProps) {
+  const fittingFrSet = useMemo(
+    () => (fittingFranchiseIds ? new Set(fittingFranchiseIds) : null),
+    [fittingFranchiseIds]
+  );
+  const fittingSnSet = useMemo(
+    () => (fittingSeasonIds ? new Set(fittingSeasonIds) : null),
+    [fittingSeasonIds]
+  );
+  const initialSort = useMemo(() => loadSavedSort(), []);
   const [search, setSearch] = useState("");
   const [artFilter, setArtFilter] = useState<ArtFilter>("all");
   const [bucketFilter, setBucketFilter] = useState<string>("all");
+  const [sortBy, setSortBy] = useState<SortField>(initialSort.sortBy);
+  const [sortDir, setSortDir] = useState<SortDir>(initialSort.sortDir);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify({ sortBy, sortDir }));
+    } catch {
+      // ignore
+    }
+  }, [sortBy, sortDir]);
 
   const buckets = useMemo(() => {
     if (!library) return [];
@@ -50,10 +100,10 @@ export function LibrarySidebar({
     return Array.from(set).sort();
   }, [library]);
 
-  const filtered = useMemo(() => {
+  const filteredAndSorted = useMemo(() => {
     if (!library) return [];
     const q = search.trim().toLowerCase();
-    return library.franchises.filter((fr) => {
+    const list = library.franchises.filter((fr) => {
       if (bucketFilter !== "all" && !fr.seasons.some((s) => s.bucket === bucketFilter)) {
         return false;
       }
@@ -66,34 +116,76 @@ export function LibrarySidebar({
       if (artFilter === "missing_art" && hasFullArt) return false;
       if (artFilter === "fits") {
         const anySelected = fr.seasons.some((s) => selectedSeasonIds.has(s.id));
-        if (anySelected || fr.total_size_bytes <= 0 || fr.total_size_bytes > lastDiscRemainingBytes) {
+        const fitsFranchise = fittingFrSet
+          ? fittingFrSet.has(fr.id) || fr.seasons.some((s) => !s.is_empty && fittingSnSet?.has(s.id))
+          : fr.total_size_bytes > 0 && fr.total_size_bytes <= lastDiscRemainingBytes;
+        if (anySelected || !fitsFranchise) {
           return false;
         }
       }
       return true;
     });
-  }, [library, search, artFilter, bucketFilter, selectedSeasonIds, lastDiscRemainingBytes]);
+
+    const mult = sortDir === "asc" ? 1 : -1;
+    list.sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === "name") {
+        cmp = a.primary_title.localeCompare(b.primary_title, undefined, { sensitivity: "base" });
+      } else if (sortBy === "size") {
+        cmp = a.total_size_bytes - b.total_size_bytes;
+      } else if (sortBy === "episodes") {
+        cmp = a.total_episodes - b.total_episodes;
+      } else if (sortBy === "seasons") {
+        cmp = a.seasons.length - b.seasons.length;
+      } else if (sortBy === "art") {
+        const scoreA = (a.has_poster ? 1 : 0) + (a.has_logo ? 1 : 0);
+        const scoreB = (b.has_poster ? 1 : 0) + (b.has_logo ? 1 : 0);
+        cmp = scoreA - scoreB;
+      }
+      if (cmp === 0) {
+        cmp = a.primary_title.localeCompare(b.primary_title, undefined, { sensitivity: "base" });
+      }
+      return cmp * mult;
+    });
+    return list;
+  }, [library, search, artFilter, bucketFilter, selectedSeasonIds, lastDiscRemainingBytes, fittingFrSet, fittingSnSet, sortBy, sortDir]);
+
+  const onSortedOrderRef = useRef(onSortedOrderChange);
+  onSortedOrderRef.current = onSortedOrderChange;
+  const lastOrderSigRef = useRef("");
+
+  useEffect(() => {
+    const nextIds = filteredAndSorted.map((f) => f.id);
+    const sig = nextIds.join(",");
+    if (sig !== lastOrderSigRef.current) {
+      lastOrderSigRef.current = sig;
+      onSortedOrderRef.current?.(nextIds);
+    }
+  }, [filteredAndSorted]);
 
   const toggleExpand = (fid: string) => {
     setExpanded((prev) => ({ ...prev, [fid]: !prev[fid] }));
   };
 
+  const rootCount = library?.roots.filter((r) => r.enabled).length ?? 0;
+
   return (
-    <section className="flex flex-col rounded-xl border border-slate-800 bg-slate-900/60 overflow-hidden h-[calc(100vh-158px)] min-h-[540px]">
-      {/* Filter Header */}
-      <div className="border-b border-slate-800 p-3 space-y-2.5 bg-slate-900/90">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-100">
+    <section className="flex flex-col rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] overflow-hidden h-[calc(100vh-158px)] min-h-[540px]">
+      {/* Filter & Sort Header */}
+      <div className="border-b border-[var(--border-hairline)] p-3 space-y-2.5 bg-[var(--bg-panel)]">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-bold text-[var(--ink-primary)] tabular-nums">
             Anime Library{" "}
-            <span className="text-xs font-normal text-slate-400">
-              ({library?.total_franchises ?? 0} titles · {library?.total_episodes ?? 0} eps)
+            <span className="text-xs font-normal text-[var(--ink-muted)]">
+              ({library?.total_franchises ?? 0} titles · {library?.total_episodes ?? 0} eps
+              {rootCount > 1 ? ` · ${rootCount} paths` : ""})
             </span>
           </h2>
           {selectedSeasonIds.size > 0 && (
             <button
               type="button"
               onClick={onClearSelection}
-              className="text-xs text-rose-400 hover:text-rose-300"
+              className="inline-flex items-center gap-1 rounded-md border border-red-700 bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 shadow-sm transition-colors"
             >
               Clear ({selectedSeasonIds.size})
             </button>
@@ -101,16 +193,17 @@ export function LibrarySidebar({
         </div>
 
         <div className="relative">
-          <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500" />
+          <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[var(--ink-muted)]" />
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search primary or alternate title..."
-            className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+            className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] pl-8 pr-3 py-1.5 text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--bd-accent)] focus:outline-none"
           />
         </div>
 
+        {/* Filter Chips + Folder/Source Filter */}
         <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
@@ -124,10 +217,10 @@ export function LibrarySidebar({
               key={id}
               type="button"
               onClick={() => setArtFilter(id)}
-              className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+              className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
                 artFilter === id
-                  ? "bg-indigo-600 text-white"
-                  : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  ? "bg-[var(--bd-accent)] border-[var(--bd-accent)] text-white"
+                  : "bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
               }`}
             >
               {label}
@@ -135,32 +228,74 @@ export function LibrarySidebar({
           ))}
 
           {buckets.length > 1 && (
-            <select
-              value={bucketFilter}
-              onChange={(e) => setBucketFilter(e.target.value)}
-              className="ml-auto rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300"
-            >
-              <option value="all">All Folders</option>
-              {buckets.map((b) => (
-                <option key={b} value={b}>
-                  {b}
-                </option>
-              ))}
-            </select>
+            <label className="ml-auto inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+              <FolderTree className="h-3 w-3" />
+              <select
+                value={bucketFilter}
+                onChange={(e) => setBucketFilter(e.target.value)}
+                aria-label="Filter by source folder"
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] text-[var(--ink-primary)]"
+              >
+                <option value="all">All Folders</option>
+                {buckets.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+            </label>
           )}
+        </div>
+
+        {/* Ordering Bar */}
+        <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5">
+          <span className="text-[11px] font-medium text-[var(--ink-secondary)]">Order by</span>
+          <div className="flex items-center gap-1.5">
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortField)}
+              aria-label="Order anime by"
+              className="rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)]"
+            >
+              <option value="name">Name</option>
+              <option value="size">Total Size</option>
+              <option value="episodes">Episode Count</option>
+              <option value="seasons">Season Count</option>
+              <option value="art">Artwork Status</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+              className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+              title="Toggle ascending / descending order"
+            >
+              {sortDir === "asc" ? (
+                <>
+                  <ArrowUpNarrowWide className="h-3 w-3 text-[var(--bd-accent)]" />
+                  Asc
+                </>
+              ) : (
+                <>
+                  <ArrowDownWideNarrow className="h-3 w-3 text-[var(--dvd-accent)]" />
+                  Desc
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Franchise List */}
-      <div className="flex-1 overflow-y-auto divide-y divide-slate-800/80">
-        {filtered.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-400">
+      <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)] bg-[var(--bg-card)]">
+        {filteredAndSorted.length === 0 ? (
+          <div className="p-8 text-center text-xs text-[var(--ink-muted)]">
             {library?.total_franchises === 0
-              ? "No anime folders found in ANIME_CONTAINER_ROOT. Mount your anime directory or run Rescan."
-              : "No anime match the current search/filters."}
+              ? "No anime folders found. Configure your anime paths in Settings or run Rescan."
+              : "No anime match the current search or filters."}
           </div>
         ) : (
-          filtered.map((fr) => {
+          filteredAndSorted.map((fr) => {
             const nonEmptySeasons = fr.seasons.filter((s) => !s.is_empty);
             const selectedCount = nonEmptySeasons.filter((s) => selectedSeasonIds.has(s.id)).length;
             const allSelected = nonEmptySeasons.length > 0 && selectedCount === nonEmptySeasons.length;
@@ -168,31 +303,32 @@ export function LibrarySidebar({
             const isExpanded = !!expanded[fr.id];
             const fitsRemaining =
               selectedCount === 0 &&
-              fr.total_size_bytes > 0 &&
-              fr.total_size_bytes <= lastDiscRemainingBytes;
+              (fittingFrSet
+                ? fittingFrSet.has(fr.id)
+                : fr.total_size_bytes > 0 && fr.total_size_bytes <= lastDiscRemainingBytes);
             const hasFullArt = fr.has_poster && fr.has_logo;
 
             return (
-              <div key={fr.id} className="bg-slate-900/30">
-                <div className="flex items-start gap-2.5 p-2.5 hover:bg-slate-800/40">
+              <div key={fr.id} className="bg-[var(--bg-card)]">
+                <div className="flex items-start gap-2.5 p-2.5 hover:bg-[var(--bg-subtle)] transition-colors">
                   <button
                     type="button"
                     disabled={nonEmptySeasons.length === 0}
                     onClick={() => onToggleFranchise(fr)}
-                    className="mt-1 text-slate-400 hover:text-indigo-400 disabled:opacity-30"
+                    className="mt-1 text-[var(--ink-muted)] hover:text-[var(--dvd-accent)] disabled:opacity-30"
                     title="Select/deselect all seasons"
                   >
                     {allSelected ? (
-                      <CheckSquare className="h-4 w-4 text-indigo-400" />
+                      <CheckSquare className="h-4 w-4 text-[var(--dvd-accent)]" />
                     ) : someSelected ? (
-                      <CheckSquare className="h-4 w-4 text-amber-400" />
+                      <CheckSquare className="h-4 w-4 text-[var(--bd-accent)]" />
                     ) : (
                       <Square className="h-4 w-4" />
                     )}
                   </button>
 
                   {/* Poster thumbnail */}
-                  <div className="h-12 w-9 shrink-0 overflow-hidden rounded border border-slate-700 bg-slate-800 flex items-center justify-center">
+                  <div className="h-12 w-9 shrink-0 overflow-hidden rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex items-center justify-center">
                     {fr.has_poster ? (
                       <img
                         src={artImageUrl(fr.id, "bg", true, artCacheBust)}
@@ -201,7 +337,7 @@ export function LibrarySidebar({
                         loading="lazy"
                       />
                     ) : (
-                      <ImageIcon className="h-4 w-4 text-slate-600" />
+                      <ImageIcon className="h-4 w-4 text-[var(--ink-muted)]" />
                     )}
                   </div>
 
@@ -214,16 +350,16 @@ export function LibrarySidebar({
                         className="text-left group flex items-start gap-1 min-w-0"
                       >
                         {isExpanded ? (
-                          <ChevronDown className="h-3.5 w-3.5 mt-0.5 shrink-0 text-slate-500" />
+                          <ChevronDown className="h-3.5 w-3.5 mt-0.5 shrink-0 text-[var(--ink-muted)]" />
                         ) : (
-                          <ChevronRight className="h-3.5 w-3.5 mt-0.5 shrink-0 text-slate-500" />
+                          <ChevronRight className="h-3.5 w-3.5 mt-0.5 shrink-0 text-[var(--ink-muted)]" />
                         )}
                         <div className="min-w-0">
-                          <div className="text-xs font-semibold text-slate-100 group-hover:text-indigo-300 truncate">
+                          <div className="text-xs font-semibold text-[var(--ink-primary)] group-hover:text-[var(--bd-accent)] truncate">
                             {fr.primary_title}
                           </div>
                           {fr.alternate_title && (
-                            <div className="text-[11px] text-slate-400 truncate">
+                            <div className="text-[11px] text-[var(--ink-muted)] truncate">
                               {fr.alternate_title}
                             </div>
                           )}
@@ -231,27 +367,51 @@ export function LibrarySidebar({
                       </button>
 
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {fr.is_uncensored && (
+                          <span
+                            className="inline-flex items-center rounded border border-pink-400/60 bg-pink-500/15 px-1.5 py-0.5 text-[10px] font-bold text-pink-400"
+                            title="Uncensored anime detected (folder ends with U)"
+                          >
+                            U
+                          </span>
+                        )}
                         {fitsRemaining && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                            <Sparkles className="h-2.5 w-2.5" /> Fits!
+                          <span
+                            className="inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{
+                              backgroundColor: "var(--ok-bg)",
+                              borderColor: "var(--ok-border)",
+                              color: "var(--ok-ink)",
+                            }}
+                          >
+                            <CheckCircle2 className="h-2.5 w-2.5" /> Fits
                           </span>
                         )}
                         <button
                           type="button"
                           onClick={() => onOpenArtPicker(fr)}
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium border ${
+                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold border"
+                          style={
                             hasFullArt
-                              ? "border-emerald-500/30 bg-emerald-950/40 text-emerald-300 hover:bg-emerald-900/50"
-                              : "border-amber-500/40 bg-amber-950/40 text-amber-300 hover:bg-amber-900/50"
-                          }`}
+                              ? {
+                                  backgroundColor: "var(--ok-bg)",
+                                  borderColor: "var(--ok-border)",
+                                  color: "var(--ok-ink)",
+                                }
+                              : {
+                                  backgroundColor: "var(--warn-bg)",
+                                  borderColor: "var(--warn-border)",
+                                  color: "var(--warn-ink)",
+                                }
+                          }
                         >
                           {hasFullArt ? "Art OK" : "Fetch Art"}
                         </button>
                       </div>
                     </div>
 
-                    <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400">
-                      <span className="font-medium text-slate-300">
+                    <div className="mt-1 flex items-center gap-2 text-[11px] text-[var(--ink-muted)] tabular-nums">
+                      <span className="font-semibold text-[var(--ink-secondary)]">
                         {formatBytes(fr.total_size_bytes)}
                       </span>
                       <span>·</span>
@@ -266,48 +426,90 @@ export function LibrarySidebar({
 
                 {/* Expanded Seasons */}
                 {isExpanded && (
-                  <div className="bg-slate-950/60 border-t border-slate-800/70 pl-9 pr-3 py-1.5 space-y-1">
+                  <div className="bg-[var(--bg-subtle)] border-t border-[var(--border-hairline)] pl-9 pr-3 py-1.5 space-y-1">
                     {fr.seasons.map((season) => {
                       const isChecked = selectedSeasonIds.has(season.id);
                       const seasonLabel =
                         season.kind === "season"
                           ? `Season ${season.season_number}`
                           : season.special_subtitle || season.kind.toUpperCase();
+                      const variantCount = Math.max(
+                        season.artwork.saved_posters.length,
+                        season.artwork.saved_logos.length
+                      );
+
                       return (
                         <div
                           key={season.id}
                           className={`flex items-center justify-between gap-2 rounded px-2 py-1 text-xs ${
-                            season.is_empty
-                              ? "opacity-45 cursor-not-allowed"
-                              : "hover:bg-slate-800/50 cursor-pointer"
+                            season.is_empty ? "opacity-50" : "hover:bg-[var(--bg-hover)]"
                           }`}
-                          onClick={() => !season.is_empty && onToggleSeason(season.id)}
                         >
-                          <div className="flex items-center gap-2 min-w-0">
+                          <button
+                            type="button"
+                            disabled={season.is_empty}
+                            onClick={() => !season.is_empty && onToggleSeason(season.id)}
+                            className="flex items-center gap-2 min-w-0 flex-1 text-left disabled:cursor-not-allowed"
+                          >
                             {season.is_empty ? (
-                              <Square className="h-3.5 w-3.5 text-slate-600 shrink-0" />
+                              <Square className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
                             ) : isChecked ? (
-                              <CheckSquare className="h-3.5 w-3.5 text-indigo-400 shrink-0" />
+                              <CheckSquare className="h-3.5 w-3.5 text-[var(--dvd-accent)] shrink-0" />
                             ) : (
-                              <Square className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                              <Square className="h-3.5 w-3.5 text-[var(--ink-muted)] shrink-0" />
                             )}
-                            <span className="truncate text-slate-200">{seasonLabel}</span>
+                            <span className="truncate font-medium text-[var(--ink-primary)]">
+                              {seasonLabel}
+                            </span>
+                            {rootCount > 1 && (
+                              <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-1 py-0 text-[10px] text-[var(--ink-muted)]">
+                                {season.root_label}
+                              </span>
+                            )}
                             {season.is_empty && (
-                              <span className="rounded bg-slate-800 px-1.5 py-0.2 text-[10px] text-slate-400">
+                              <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-1.5 text-[10px] text-[var(--ink-muted)]">
                                 Empty
                               </span>
                             )}
                             {season.has_missing_episodes && (
                               <span
-                                className="inline-flex items-center gap-0.5 text-[10px] text-amber-400"
+                                className="inline-flex items-center gap-0.5 text-[10px]"
+                                style={{ color: "var(--warn-ink)" }}
                                 title={`Missing episodes: ${season.missing_episode_numbers.join(", ")}`}
                               >
                                 <AlertTriangle className="h-3 w-3" /> Missing ep
                               </span>
                             )}
-                          </div>
-                          <div className="shrink-0 text-[11px] text-slate-400">
-                            {season.episode_count} eps · {formatBytes(season.total_size_bytes)}
+                            {!isChecked && !season.is_empty && fittingSnSet?.has(season.id) && (
+                              <span
+                                className="rounded border px-1 py-0 text-[10px] font-semibold"
+                                style={{
+                                  backgroundColor: "var(--ok-bg)",
+                                  borderColor: "var(--ok-border)",
+                                  color: "var(--ok-ink)",
+                                }}
+                              >
+                                Fits
+                              </span>
+                            )}
+                          </button>
+
+                          <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                            {fr.seasons.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenArtPicker(fr, season.id)}
+                                className="rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                                title="Select poster/logo specifically for this season"
+                              >
+                                {season.artwork.scope === "season" || season.artwork.scope === "local_cd"
+                                  ? `Season Art${variantCount > 1 ? ` (${variantCount})` : ""}`
+                                  : "Season Art"}
+                              </button>
+                            )}
+                            <span className="text-[11px] text-[var(--ink-muted)]">
+                              {season.episode_count} eps · {formatBytes(season.total_size_bytes)}
+                            </span>
                           </div>
                         </div>
                       );

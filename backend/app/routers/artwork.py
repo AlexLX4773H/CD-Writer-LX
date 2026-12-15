@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.deps import AppContainer, get_container
 from app.models.library import ArtworkInfo
@@ -19,6 +19,9 @@ router = APIRouter(prefix="/api/artwork", tags=["artwork"])
 class SelectArtworkRequest(BaseModel):
     poster_url: str | None = None
     logo_url: str | None = None
+    poster_urls: list[str] = Field(default_factory=list)
+    logo_urls: list[str] = Field(default_factory=list)
+    season_id: str | None = None
     provider: str = "fanart"
 
 
@@ -39,6 +42,7 @@ async def get_artwork_candidates(
     query: str | None = Query(default=None),
     tvdb_id: int | None = Query(default=None),
     tmdb_id: int | None = Query(default=None),
+    season_id: str | None = Query(default=None),
     container: AppContainer = Depends(get_container),
 ) -> ArtworkCandidatesResponse:
     lib = container.get_library(force_scan=False)
@@ -52,6 +56,7 @@ async def get_artwork_candidates(
         query_override=query,
         tvdb_override=tvdb_id,
         tmdb_override=tmdb_id,
+        season_id=season_id,
     )
 
 
@@ -65,8 +70,8 @@ async def select_artwork(
     franchise = next((f for f in lib.franchises if f.id == franchise_id), None)
     if franchise is None:
         raise HTTPException(status_code=404, detail="Franchise not found")
-    if not payload.poster_url and not payload.logo_url:
-        raise HTTPException(status_code=400, detail="Provide poster_url and/or logo_url")
+    if not payload.poster_url and not payload.logo_url and not payload.poster_urls and not payload.logo_urls:
+        raise HTTPException(status_code=400, detail="Provide poster_url(s) and/or logo_url(s)")
 
     settings = container.store.get_settings()
     artwork, warnings = await container.fetcher.download_and_save_artwork(
@@ -74,6 +79,9 @@ async def select_artwork(
         settings=settings,
         poster_url=payload.poster_url,
         logo_url=payload.logo_url,
+        poster_urls=payload.poster_urls,
+        logo_urls=payload.logo_urls,
+        season_id=payload.season_id,
         provider=payload.provider,
     )
     container.get_library(force_scan=True)

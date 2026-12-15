@@ -2,6 +2,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from app.models.library import AnimeRootMapping
 from app.services.scanner import parse_folder_name, scan_library
 
 
@@ -113,3 +114,145 @@ def test_scanner_grouping_cd_exclusion_empty_and_read_only(tmp_path: Path):
 
     yn_fr = by_title["Your Name"]
     assert yn_fr.seasons[0].kind == "movie"
+
+
+def test_multi_root_scan_merges_franchises_and_per_season_art(tmp_path: Path):
+    root1 = tmp_path / "drive_l"
+    root2 = tmp_path / "drive_d"
+    cfg_root = tmp_path / "config"
+
+    s1_dir = root1 / "Dandadan"
+    s1_dir.mkdir(parents=True)
+    (s1_dir / "Dandadan - 01.mkv").write_bytes(b"1" * 1000)
+    _make_img(s1_dir / "cd" / "poster.jpg", (1000, 1426), "RGB")
+    _make_img(s1_dir / "cd" / "logo.png", (800, 310), "RGBA")
+
+    s2_dir = root2 / "Dandadan Season 2"
+    s2_dir.mkdir(parents=True)
+    (s2_dir / "Dandadan S2 - 01.mkv").write_bytes(b"2" * 2000)
+    _make_img(s2_dir / "cd" / "s2_poster.jpg", (1000, 1426), "RGB")
+    _make_img(s2_dir / "cd" / "s2_poster_alt.jpg", (1000, 1426), "RGB")
+
+    roots = [
+        AnimeRootMapping(
+            id="root_1",
+            label="Drive L",
+            container_path=str(root1),
+            windows_host_root=r"L:\Anime\Anime_1",
+        ),
+        AnimeRootMapping(
+            id="root_2",
+            label="Drive D",
+            container_path=str(root2),
+            windows_host_root=r"D:\MoreAnime",
+        ),
+    ]
+    lib = scan_library(root1, cfg_root, roots=roots)
+    assert lib.total_franchises == 1
+    assert lib.total_seasons == 2
+    fr = lib.franchises[0]
+    assert fr.total_size_bytes == 3000
+
+    sn1, sn2 = fr.seasons
+    assert sn1.source_windows_root == r"L:\Anime\Anime_1"
+    assert sn2.source_windows_root == r"D:\MoreAnime"
+    assert sn2.root_label == "Drive D"
+    assert len(sn2.artwork.saved_posters) == 2
+    assert sn2.artwork.inherited is True  # logo inherited from S1 while poster is local S2
+    assert sn2.artwork.background_jpg and "s2_poster" in sn2.artwork.background_jpg
+
+
+def test_unconventional_roman_part_level_and_no_fake_season_bucket(tmp_path: Path):
+    p_s2 = parse_folder_name("Strike the Blood II")
+    assert (p_s2.primary_title, p_s2.kind, p_s2.season_number) == ("Strike the Blood", "season", 2)
+
+    p_s5 = parse_folder_name("Strike the Blood V")
+    assert (p_s5.primary_title, p_s5.kind, p_s5.season_number) == ("Strike the Blood", "season", 5)
+
+    p_ova = parse_folder_name("Strike the Blood OVA")
+    assert p_ova.primary_title == "Strike the Blood"
+    assert p_ova.kind == "ova"
+
+    p_part = parse_folder_name("Dr. Stone Part 2")
+    assert (p_part.primary_title, p_part.kind, p_part.season_number) == ("Dr. Stone", "season", 2)
+
+    p_alt_sub = parse_folder_name("Nanatsu no Taizai (The Seven Deadly Sins) Mokushiroku no Yonkishi Season 2")
+    assert p_alt_sub.primary_title == "Nanatsu no Taizai Mokushiroku no Yonkishi"
+    assert p_alt_sub.alternate_title == "The Seven Deadly Sins"
+    assert p_alt_sub.season_number == 2
+
+    root = tmp_path / "anime"
+    cfg = tmp_path / "config"
+
+    for suffix in ["", " II", " III", " IV", " V", " OVA"]:
+        d = root / f"Strike the Blood{suffix}"
+        d.mkdir(parents=True)
+        (d / f"ep{suffix or '1'}.mkv").write_bytes(b"a" * 1000)
+
+    lvl1 = root / "Toaru Majutsu"
+    lvl1.mkdir(parents=True)
+    (lvl1 / "01.mkv").write_bytes(b"b" * 1000)
+    lvl2 = root / "Toaru Majutsu Level 2"
+    lvl2.mkdir(parents=True)
+    (lvl2 / "01.mkv").write_bytes(b"c" * 1000)
+
+    # Nested Season 1 / Season 2 subfolders inside an anime directory must NOT become fake titles
+    rezero = root / "ReZERO -Starting Life in Another World- Break Time (ReZero Karakara Hajimeru Isekai Seikatsu)"
+    (rezero / "Season 1").mkdir(parents=True)
+    ((rezero / "Season 1") / "01.mkv").write_bytes(b"d" * 500)
+    (rezero / "Season 2").mkdir(parents=True)
+    ((rezero / "Season 2") / "01.mkv").write_bytes(b"e" * 500)
+
+    lib = scan_library(root, cfg)
+    titles = {f.primary_title for f in lib.franchises}
+    assert "Season 1" not in titles
+    assert "Season 2" not in titles
+    assert "Strike the Blood" in titles
+    assert "Toaru Majutsu" in titles
+
+    stb = next(f for f in lib.franchises if f.primary_title == "Strike the Blood")
+    assert len(stb.seasons) == 6
+
+    tm = next(f for f in lib.franchises if f.primary_title == "Toaru Majutsu")
+    assert len(tm.seasons) == 2
+
+    rz = next(f for f in lib.franchises if "ReZERO" in f.primary_title)
+    assert len(rz.seasons) == 1
+    assert rz.total_episodes == 2
+    assert [ep.season_number for ep in rz.seasons[0].episodes] == [1, 2]
+
+
+def test_uncensored_trailing_capital_u_detection(tmp_path: Path):
+    p_u1 = parse_folder_name("Aesthetica of a Rogue Hero (Hagure Yuusha no Aesthetica) U")
+    assert p_u1.is_uncensored is True
+    assert p_u1.primary_title == "Aesthetica of a Rogue Hero"
+    assert p_u1.alternate_title == "Hagure Yuusha no Aesthetica"
+    assert p_u1.season_number == 1
+
+    p_u2 = parse_folder_name("Tales of Wedding Rings (Kekkon Yubiwa Monogatari) Season 2 U")
+    assert p_u2.is_uncensored is True
+    assert p_u2.primary_title == "Tales of Wedding Rings"
+    assert p_u2.season_number == 2
+
+    p_u3 = parse_folder_name("Show Name U Season 2")
+    assert p_u3.is_uncensored is True
+    assert p_u3.primary_title == "Show Name"
+    assert p_u3.season_number == 2
+
+    p_normal = parse_folder_name("Inu x Boku Secret Service")
+    assert p_normal.is_uncensored is False
+
+    root = tmp_path / "anime"
+    cfg = tmp_path / "config"
+    for folder in ["Iya na Kao U", "Iya na Kao Season 2 U", "Safe Show"]:
+        d = root / folder
+        d.mkdir(parents=True)
+        (d / "01.mkv").write_bytes(b"z" * 1000)
+
+    lib = scan_library(root, cfg)
+    iya = next(f for f in lib.franchises if f.primary_title == "Iya na Kao")
+    safe = next(f for f in lib.franchises if f.primary_title == "Safe Show")
+    assert iya.is_uncensored is True
+    assert len(iya.seasons) == 2
+    assert all(s.is_uncensored for s in iya.seasons)
+    assert safe.is_uncensored is False

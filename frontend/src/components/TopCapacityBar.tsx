@@ -1,4 +1,4 @@
-import { Disc3, Download, ImagePlus, RefreshCw, Settings } from "lucide-react";
+import { Disc3, Download, ImagePlus, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import type { BulkFetchStatus, BurnPlan, LibraryIndex, MediaType } from "../types";
 import { formatBytes } from "../utils/format";
 
@@ -8,16 +8,24 @@ interface TopCapacityBarProps {
   discs: MediaType[];
   scanning: boolean;
   bulkJob: BulkFetchStatus | null;
+  theme: "light" | "dark";
+  onToggleTheme: () => void;
   onRescan: () => void;
   onFetchMissingArt: () => void;
   onOpenSettings: () => void;
   onOpenExport: () => void;
 }
 
-const DISC_COLORS: Record<MediaType, string> = {
-  CD: "bg-sky-500",
-  DVD: "bg-indigo-500",
-  BD: "bg-violet-500",
+const DISC_BAR_CLASS: Record<MediaType, string> = {
+  CD: "bg-[var(--cd-bar)]",
+  DVD: "bg-[var(--dvd-accent)]",
+  BD: "bg-[var(--bd-accent)]",
+};
+
+const DISC_CHIP_CLASS: Record<MediaType, string> = {
+  CD: "disc-sheen-cd",
+  DVD: "disc-sheen-dvd",
+  BD: "disc-sheen-bd",
 };
 
 export function TopCapacityBar({
@@ -26,6 +34,8 @@ export function TopCapacityBar({
   discs,
   scanning,
   bulkJob,
+  theme,
+  onToggleTheme,
   onRescan,
   onFetchMissingArt,
   onOpenSettings,
@@ -47,55 +57,68 @@ export function TopCapacityBar({
       .join(" + ");
   })();
 
-  const hasContent = (plan?.discs.some((d) => d.segments.length > 0) ?? false);
+  const hasContent = plan?.discs.some((d) => d.segments.length > 0) ?? false;
 
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/95 backdrop-blur px-4 py-3">
-      <div className="mx-auto max-w-[1680px] flex flex-col gap-3">
+    <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-3">
+      <div className="mx-auto w-full max-w-[2400px] flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* Brand */}
+          {/* Optical Console Brand */}
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600/20 border border-indigo-500/40 text-indigo-400">
-              <Disc3 className="h-5 w-5" />
+            <div
+              className="optical-emblem relative flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border-strong)]"
+              aria-hidden="true"
+            >
+              <span className="flex h-3.5 w-3.5 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-panel)]">
+                <Disc3 className="h-2.5 w-2.5 text-[var(--ink-primary)]" />
+              </span>
             </div>
             <div>
-              <h1 className="text-base font-semibold tracking-tight text-slate-100 leading-none">
+              <h1 className="text-base font-bold tracking-tight text-[var(--ink-primary)] leading-none">
                 CD Writer LX
               </h1>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Single-Layer Optical Disc Archiver · CDBurnerXP & Epson Photo+
+              <p className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                Optical Disc Mastering · CDBurnerXP & Epson Photo+
               </p>
             </div>
           </div>
 
-          {/* 4 Live Readout Pills */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">Selected</div>
-              <div className="text-sm font-semibold text-slate-100">{formatBytes(selectedBytes)}</div>
+          {/* 4 Live Capacity Cells */}
+          <div className="flex flex-wrap items-center gap-2 tabular-nums">
+            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                Selected
+              </div>
+              <div className="text-sm font-semibold text-[var(--ink-primary)]">
+                {formatBytes(selectedBytes)}
+              </div>
             </div>
 
-            <div className="rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                Total Capacity ({comboLabel || "None"})
+            <div className="rounded-md border border-[var(--dvd-border)] bg-[var(--dvd-tint)] px-3 py-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--dvd-ink)]">
+                Capacity ({comboLabel || "None"})
               </div>
-              <div className="text-sm font-semibold text-indigo-300">{formatBytes(capacityBytes)}</div>
+              <div className="text-sm font-semibold text-[var(--dvd-ink)]">
+                {formatBytes(capacityBytes)}
+              </div>
             </div>
 
             <div
-              className={`rounded-lg border px-3 py-1.5 ${
-                overflowBytes > 0
-                  ? "border-rose-500/50 bg-rose-950/40"
-                  : "border-emerald-500/30 bg-emerald-950/20"
-              }`}
+              className="rounded-md border px-3 py-1.5"
+              style={{
+                backgroundColor: overflowBytes > 0 ? "var(--err-bg)" : "var(--ok-bg)",
+                borderColor: overflowBytes > 0 ? "var(--err-border)" : "var(--ok-border)",
+              }}
             >
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">
+              <div
+                className="text-[10px] font-semibold uppercase tracking-wider"
+                style={{ color: overflowBytes > 0 ? "var(--err-ink)" : "var(--ok-ink)" }}
+              >
                 {overflowBytes > 0 ? "Overflow" : "Size Remaining"}
               </div>
               <div
-                className={`text-sm font-semibold ${
-                  overflowBytes > 0 ? "text-rose-400" : "text-emerald-400"
-                }`}
+                className="text-sm font-semibold"
+                style={{ color: overflowBytes > 0 ? "var(--err-ink)" : "var(--ok-ink)" }}
               >
                 {overflowBytes > 0
                   ? `+${formatBytes(overflowBytes)} over`
@@ -103,23 +126,23 @@ export function TopCapacityBar({
               </div>
             </div>
 
-            <div className="rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5">
-              <div className="text-[10px] uppercase tracking-wider text-slate-400">
+            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 py-1.5">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
                 Rest of Library
               </div>
-              <div className="text-sm font-semibold text-amber-300">
+              <div className="text-sm font-semibold text-[var(--ink-secondary)]">
                 {formatBytes(restOfLibraryBytes)} unselected
               </div>
             </div>
           </div>
 
-          {/* Quick Actions */}
-          <div className="flex flex-wrap items-center gap-2">
+          {/* Toolbar Actions */}
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={onRescan}
               disabled={scanning}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
               {scanning ? "Scanning..." : "Rescan"}
@@ -129,9 +152,9 @@ export function TopCapacityBar({
               type="button"
               onClick={onFetchMissingArt}
               disabled={bulkJob?.status === "running"}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-60"
             >
-              <ImagePlus className="h-3.5 w-3.5 text-sky-400" />
+              <ImagePlus className="h-3.5 w-3.5 text-[var(--dvd-accent)]" />
               {bulkJob?.status === "running"
                 ? `Fetching ${bulkJob.completed}/${bulkJob.total}`
                 : "Fetch Missing Art"}
@@ -140,7 +163,7 @@ export function TopCapacityBar({
             <button
               type="button"
               onClick={onOpenSettings}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
             >
               <Settings className="h-3.5 w-3.5" />
               Settings
@@ -148,9 +171,19 @@ export function TopCapacityBar({
 
             <button
               type="button"
+              onClick={onToggleTheme}
+              title={theme === "light" ? "Switch to Dark Polycarbonate theme" : "Switch to Brushed Silver theme"}
+              aria-label={theme === "light" ? "Switch to Dark Polycarbonate theme" : "Switch to Brushed Silver theme"}
+              className="inline-flex items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] p-1.5 text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              {theme === "light" ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
+            </button>
+
+            <button
+              type="button"
               onClick={onOpenExport}
               disabled={!hasContent}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--bd-accent)] bg-[var(--bd-accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--bd-accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Download className="h-3.5 w-3.5" />
               Export .dxp & .etdx
@@ -160,24 +193,32 @@ export function TopCapacityBar({
 
         {/* Segmented Per-Disc Capacity Strip */}
         {plan && plan.discs.length > 0 && (
-          <div className="grid gap-2" style={{ gridTemplateColumns: `repeat(${plan.discs.length}, minmax(0, 1fr))` }}>
+          <div
+            className="grid gap-2 tabular-nums"
+            style={{ gridTemplateColumns: `repeat(${plan.discs.length}, minmax(0, 1fr))` }}
+          >
             {plan.discs.map((disc) => (
               <div
                 key={disc.disc_index}
-                className="rounded-md border border-slate-800 bg-slate-900/70 px-2.5 py-1.5"
+                className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-1.5"
               >
-                <div className="flex items-center justify-between text-[11px] mb-1">
-                  <span className="font-medium text-slate-200">
-                    Disc {disc.disc_index} [{disc.media_type}]
+                <div className="flex items-center justify-between text-[11px] mb-1 gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
+                    <span
+                      className={`inline-block rounded border px-1.5 py-0 text-[10px] font-bold leading-4 ${DISC_CHIP_CLASS[disc.media_type]}`}
+                    >
+                      {disc.media_type}
+                    </span>
+                    Disc {disc.disc_index}
                   </span>
-                  <span className="text-slate-400">
+                  <span className="text-[var(--ink-secondary)]">
                     {formatBytes(disc.used_bytes)} / {formatBytes(disc.usable_capacity_bytes)} ({disc.fill_percent}%)
                   </span>
                 </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div className="h-1.5 w-full overflow-hidden rounded-sm bg-[var(--bg-subtle)] border border-[var(--border-hairline)]">
                   <div
                     className={`h-full transition-all duration-300 ${
-                      disc.fill_percent > 98 ? "bg-amber-400" : DISC_COLORS[disc.media_type]
+                      disc.fill_percent > 98 ? "bg-amber-600" : DISC_BAR_CLASS[disc.media_type]
                     }`}
                     style={{ width: `${Math.min(100, disc.fill_percent)}%` }}
                   />

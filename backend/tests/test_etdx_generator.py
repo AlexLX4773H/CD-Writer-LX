@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 from app.db.store import AppSettings
 from app.models.library import AnimeFranchise, ArtworkInfo, EpisodeItem, LibraryIndex, SeasonEntry
 from app.models.planner import DiscSegment, PlannedDisc
-from app.services.etdx_generator import build_default_cover_config, generate_etdx_bytes
+from app.services.etdx_generator import build_default_cover_config, generate_etdx_bytes, render_disc_print_png
 
 
 def _make_art(dir_path: Path, name: str, bg_color: tuple[int, int, int], logo_color: tuple[int, int, int]) -> tuple[str, str]:
@@ -176,3 +176,126 @@ def test_etdx_dl001_and_dl007_side_aware_colors(tmp_path: Path):
         assert len(info["editedPaperSize"]["imageFrames"]) == 2
         assert info["editedPaperSize"]["sender"]["show"] is True
         assert len(info["editedPaperSize"]["photos"]) == 4
+
+
+def test_print_presets_and_render_120mm_png(tmp_path: Path):
+    settings = AppSettings()
+    assert [p.name for p in settings.print_presets] == ["Hp DVD", "Sticker Label", "Verb BD", "Verb CD"]
+
+    bg, logo = _make_art(tmp_path / "art_png", "sample", (40, 90, 140), (240, 200, 60))
+    fr = _make_fr("f1", "Sample Show", bg, logo)
+    lib = LibraryIndex(scanned_at="2026-01-01T00:00:00Z", container_root="/media/anime", franchises=[fr])
+
+    disc_bd = PlannedDisc(
+        disc_index=1,
+        media_type="BD",
+        usable_capacity_bytes=24_200_000_000,
+        used_bytes=500_000_000,
+        remaining_bytes=23_700_000_000,
+        fill_percent=2.1,
+        segments=[
+            DiscSegment(
+                franchise_id="f1",
+                franchise_name="Sample Show",
+                season_id="f1_s1",
+                season_folder_name="Sample Show",
+                season_relative_dir="Anime_1/Sample Show",
+                season_container_dir="/media/anime/Anime_1/Sample Show",
+                season_mtime="2026-01-01 00:00:00",
+                season_number=1,
+                kind="season",
+                episodes=fr.seasons[0].episodes,
+                segment_size_bytes=500_000_000,
+            ep_start=1.0,
+            ep_end=1.0,
+            )
+        ],
+        distinct_franchises=["f1"],
+        suggested_label_text={"f1": None},
+    )
+    cover = build_default_cover_config(disc_bd, lib, settings)
+    assert cover.print_preset_id == "verb_bd"
+    assert cover.inner_diameter_mm == 22.0
+    assert cover.outer_diameter_mm == 118.0
+
+    # Render with Sticker Label (20 / 118 mm)
+    cover.print_preset_id = "sticker_label"
+    cover.inner_diameter_mm = 20.0
+    cover.outer_diameter_mm = 118.0
+    png_bytes = render_disc_print_png(cover)
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        assert img.size == (1701, 1701)
+        assert img.mode == "RGBA"
+        # Center pixel (850, 850) must be transparent (inside 20mm hub)
+        assert img.getpixel((850, 850))[3] == 0
+        # Outer corner (5, 5) and outer rim beyond 118mm (850, 2) must be transparent
+        assert img.getpixel((5, 5))[3] == 0
+        assert img.getpixel((850, 2))[3] == 0
+        # Printable ring pixel (e.g. halfway out at x=850, y=350) must be opaque
+        assert img.getpixel((850, 350))[3] == 255
+
+
+def test_bd_badge_and_uncensored_u_overlays(tmp_path: Path):
+    settings = AppSettings()
+    bg, logo = _make_art(tmp_path / "art_u", "iya", (30, 30, 50), (220, 120, 170))
+    fr = _make_fr("f_u", "Iya na Kao", bg, logo)
+    fr.is_uncensored = True
+    fr.seasons[0].is_uncensored = True
+    lib = LibraryIndex(scanned_at="2026-01-01T00:00:00Z", container_root="/media/anime", franchises=[fr])
+
+    disc = PlannedDisc(
+        disc_index=1,
+        media_type="BD",
+        usable_capacity_bytes=24_200_000_000,
+        used_bytes=500_000_000,
+        remaining_bytes=23_700_000_000,
+        fill_percent=2.1,
+        segments=[
+            DiscSegment(
+                franchise_id="f_u",
+                franchise_name="Iya na Kao",
+                season_id="f_u_s1",
+                season_folder_name="Iya na Kao U",
+                season_relative_dir="Anime_1/Iya na Kao U",
+                season_container_dir="/media/anime/Anime_1/Iya na Kao U",
+                season_mtime="2026-01-01 00:00:00",
+                season_number=1,
+                kind="season",
+                episodes=fr.seasons[0].episodes,
+                segment_size_bytes=500_000_000,
+                ep_start=1.0,
+                ep_end=1.0,
+                is_uncensored=True,
+            )
+        ],
+        distinct_franchises=["f_u"],
+        suggested_label_text={"f_u": "Season- 1"},
+        has_uncensored=True,
+    )
+    cover = build_default_cover_config(disc, lib, settings)
+    bd_layers = [p for p in cover.photos if p.slot_id == "bd_badge"]
+    assert len(bd_layers) == 1
+    assert bd_layers[0].center == [0.0, 250.0]
+    assert abs(bd_layers[0].scale - 0.111) < 1e-6
+
+    u_layers = [m for m in cover.messages if m.layer_id == "uncensored_u"]
+    assert len(u_layers) == 1
+    u = u_layers[0]
+    assert u.content == "U"
+    assert u.font_name == "Pristina"
+    assert u.font_size == 30.0
+    assert u.color == [245, 153, 185, 255]
+    assert u.outline_color == [0, 0, 0, 255]
+    assert u.size == [212, 212]
+    assert u.center == [531.39, 0.0]
+
+    raw_etdx = generate_etdx_bytes(cover)
+    with zipfile.ZipFile(io.BytesIO(raw_etdx)) as zf:
+        names = zf.namelist()
+        assert any(n.endswith("Blu-ray_Disc.svg.png") for n in names)
+        page_id = json.loads(zf.read("page.json").decode("utf-8"))[0]
+        info = json.loads(zf.read(f"{page_id}/_info.json").decode("utf-8"))
+        assert any(m["content"] == "U" and m["fontInfo"]["color"] == [245, 153, 185, 255] for m in info["editedPaperSize"]["messages"])
+
+    png_bytes = render_disc_print_png(cover)
+    assert png_bytes.startswith(b"\x89PNG")

@@ -10,6 +10,7 @@ import type {
   LibraryIndex,
   MediaType,
   PlannedDisc,
+  RecommendedCompilation,
   SettingsPublicResponse,
   SettingsUpdatePayload,
 } from "../types";
@@ -26,22 +27,43 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T;
 }
 
+export const BD_BADGE_TOKEN = "__BD_BADGE__";
+
+export function bdBadgeUrl(): string {
+  return "/api/covers/assets/bd-badge";
+}
+
 export function artImageUrl(
   franchiseId: string,
   kind: "bg" | "logo",
   thumb = true,
-  cacheBust = 0
+  cacheBust = 0,
+  opts?: { seasonId?: string; variantPath?: string }
 ): string {
-  return `/api/media/art?franchise_id=${encodeURIComponent(franchiseId)}&kind=${kind}&thumb=${thumb}&v=${cacheBust}`;
+  const params = new URLSearchParams({
+    franchise_id: franchiseId,
+    kind,
+    thumb: String(thumb),
+    v: String(cacheBust),
+  });
+  if (opts?.seasonId) params.set("season_id", opts.seasonId);
+  if (opts?.variantPath) params.set("variant_path", opts.variantPath);
+  return `/api/media/art?${params.toString()}`;
 }
 
 export const api = {
   getLibrary: () => apiJson<LibraryIndex>("/api/library"),
   scanLibrary: () => apiJson<LibraryIndex>("/api/library/scan", { method: "POST" }),
 
-  uploadCustomArt: async (franchiseId: string, kind: "bg" | "logo", file: File): Promise<ArtworkInfo> => {
+  uploadCustomArt: async (
+    franchiseId: string,
+    kind: "bg" | "logo",
+    file: File,
+    seasonId?: string
+  ): Promise<ArtworkInfo> => {
     const fd = new FormData();
     fd.append("kind", kind);
+    if (seasonId) fd.append("season_id", seasonId);
     fd.append("file", file);
     const resp = await fetch(`/api/media/art/${encodeURIComponent(franchiseId)}`, {
       method: "POST",
@@ -53,12 +75,13 @@ export const api = {
 
   getArtworkCandidates: (
     franchiseId: string,
-    opts?: { query?: string; tvdbId?: string; tmdbId?: string }
+    opts?: { query?: string; tvdbId?: string; tmdbId?: string; seasonId?: string }
   ) => {
     const params = new URLSearchParams();
     if (opts?.query) params.set("query", opts.query);
     if (opts?.tvdbId) params.set("tvdb_id", opts.tvdbId);
     if (opts?.tmdbId) params.set("tmdb_id", opts.tmdbId);
+    if (opts?.seasonId) params.set("season_id", opts.seasonId);
     const qs = params.toString();
     return apiJson<ArtworkCandidatesResponse>(
       `/api/artwork/candidates/${encodeURIComponent(franchiseId)}${qs ? `?${qs}` : ""}`
@@ -67,7 +90,14 @@ export const api = {
 
   selectArtwork: (
     franchiseId: string,
-    payload: { poster_url?: string; logo_url?: string; provider?: string }
+    payload: {
+      poster_url?: string;
+      logo_url?: string;
+      poster_urls?: string[];
+      logo_urls?: string[];
+      season_id?: string;
+      provider?: string;
+    }
   ) =>
     apiJson<{ artwork: ArtworkInfo; warnings: string[] }>(
       `/api/artwork/select/${encodeURIComponent(franchiseId)}`,
@@ -100,7 +130,22 @@ export const api = {
       body: JSON.stringify({ selected_season_ids: selectedSeasonIds }),
     }),
 
-  getDefaultCover: (payload: { disc: PlannedDisc; plan_id?: string; template_override?: string }) =>
+  recommendContent: (payload: {
+    discs: MediaType[];
+    selected_season_ids: string[];
+    allow_partial_franchise_seasons?: boolean;
+  }) =>
+    apiJson<RecommendedCompilation[]>("/api/plan/recommend-content", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getDefaultCover: (payload: {
+    disc: PlannedDisc;
+    plan_id?: string;
+    template_override?: string;
+    reset?: boolean;
+  }) =>
     apiJson<CoverConfig>("/api/covers/default", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -112,25 +157,63 @@ export const api = {
       body: JSON.stringify(cover),
     }),
 
+  deleteCoverOverride: (planId: string, discIndex: number) =>
+    apiJson<{ reset: boolean; plan_id: string; disc_index: number }>(
+      `/api/covers/${encodeURIComponent(planId)}/${discIndex}`,
+      { method: "DELETE" }
+    ),
+
   getFranchiseColors: (franchiseId: string) =>
     apiJson<ColorPair>(`/api/covers/colors/${encodeURIComponent(franchiseId)}`),
 
-  exportDxp: (plan: BurnPlan, jobName?: string) =>
+  renderCoverPng: async (cover: CoverConfig): Promise<Blob> => {
+    const resp = await fetch("/api/covers/render-png", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cover),
+    });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `HTTP ${resp.status}`);
+    }
+    return await resp.blob();
+  },
+
+  saveCoverPngToCd: (cover: CoverConfig, planId?: string) =>
+    apiJson<{ saved_path: string | null; warning: string | null }>("/api/covers/save-png-to-cd", {
+      method: "POST",
+      body: JSON.stringify({ cover, plan_id: planId || null }),
+    }),
+
+  exportDxp: (plan: BurnPlan, jobName?: string, saveToCdFolder?: boolean) =>
     apiJson<ExportResponse>("/api/export/dxp", {
       method: "POST",
-      body: JSON.stringify({ plan, job_name: jobName || null }),
+      body: JSON.stringify({
+        plan,
+        job_name: jobName || null,
+        ...(saveToCdFolder !== undefined ? { save_to_cd_folder: saveToCdFolder } : {}),
+      }),
     }),
 
-  exportEtdx: (plan: BurnPlan, covers: CoverConfig[], jobName?: string) =>
+  exportEtdx: (plan: BurnPlan, covers: CoverConfig[], jobName?: string, saveToCdFolder?: boolean) =>
     apiJson<ExportResponse>("/api/export/etdx", {
       method: "POST",
-      body: JSON.stringify({ plan, covers, job_name: jobName || null }),
+      body: JSON.stringify({
+        plan,
+        covers,
+        job_name: jobName || null,
+        ...(saveToCdFolder !== undefined ? { save_to_cd_folder: saveToCdFolder } : {}),
+      }),
     }),
 
-  exportBundle: (plan: BurnPlan, covers: CoverConfig[], jobName?: string) =>
+  exportBundle: (plan: BurnPlan, covers: CoverConfig[], jobName?: string, saveToCdFolder?: boolean) =>
     apiJson<ExportResponse>("/api/export/bundle", {
       method: "POST",
-      body: JSON.stringify({ plan, covers, job_name: jobName || null }),
+      body: JSON.stringify({
+        plan,
+        covers,
+        job_name: jobName || null,
+        ...(saveToCdFolder !== undefined ? { save_to_cd_folder: saveToCdFolder } : {}),
+      }),
     }),
 
   getSettings: () => apiJson<SettingsPublicResponse>("/api/settings"),

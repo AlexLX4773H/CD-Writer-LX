@@ -3,6 +3,7 @@ from __future__ import annotations
 import itertools
 import uuid
 from dataclasses import dataclass
+from typing import Literal
 
 from app.config import MediaType
 from app.db.store import AppSettings
@@ -12,6 +13,7 @@ from app.models.planner import (
     ComboSuggestion,
     DiscSegment,
     PlannedDisc,
+    RecommendedCompilation,
     UnselectedSuggestion,
 )
 
@@ -86,6 +88,22 @@ def _count_fitting_episodes(episodes: list[EpisodeItem], remaining_bytes: int) -
         else:
             break
     return count
+
+
+def _episodes_fit_tail(episodes: list[EpisodeItem], tail_caps: list[int]) -> bool:
+    """Return True if ordered episodes fit strictly across `tail_caps` with zero overflow."""
+    if not tail_caps or not episodes:
+        return False
+    disc_idx = 0
+    used = 0
+    for ep in episodes:
+        while disc_idx < len(tail_caps) and used + ep.size_bytes > tail_caps[disc_idx]:
+            disc_idx += 1
+            used = 0
+        if disc_idx >= len(tail_caps):
+            return False
+        used += ep.size_bytes
+    return True
 
 
 def _pack_sequence(
@@ -390,6 +408,8 @@ def compute_burn_plan(
                 season_folder_name=b.season.folder_name,
                 season_relative_dir=b.season.relative_dir,
                 season_container_dir=b.season.container_dir,
+                source_container_root=b.season.source_container_root,
+                source_windows_root=b.season.source_windows_root,
                 season_mtime=b.episodes[0].mtime if b.episodes else "",
                 season_number=b.season.season_number,
                 kind=b.season.kind,
@@ -398,6 +418,7 @@ def compute_burn_plan(
                 is_partial_season=is_partial,
                 ep_start=b.episodes[0].episode_number,
                 ep_end=b.episodes[-1].episode_number,
+                is_uncensored=b.season.is_uncensored,
             )
             segments.append(seg)
             segs_by_fid.setdefault(b.franchise.id, []).append(seg)
@@ -418,6 +439,7 @@ def compute_burn_plan(
                 segments=segments,
                 distinct_franchises=distinct_fids,
                 suggested_label_text=suggested_labels,
+                has_uncensored=any(seg.is_uncensored for seg in segments),
             )
         )
 
@@ -428,14 +450,19 @@ def compute_burn_plan(
     overflow_bytes = sum(e.size_bytes for e in overflow_episodes)
     rest_of_library = max(0, library.total_size_bytes - total_selected)
 
-    # Last active disc remaining bytes (or last disc if empty)
-    active_discs = [d for d in planned_discs if d.used_bytes > 0]
-    if active_discs:
-        last_disc_remaining = active_discs[-1].remaining_bytes
+    # Remaining space across the last active disc plus any trailing empty discs
+    active_indices = [i for i, d in enumerate(planned_discs) if d.used_bytes > 0]
+    if active_indices:
+        last_active_idx = active_indices[-1]
+        tail_discs = planned_discs[last_active_idx:]
+        tail_caps = [d.remaining_bytes for d in tail_discs]
     elif planned_discs:
-        last_disc_remaining = planned_discs[0].usable_capacity_bytes
+        tail_discs = planned_discs
+        tail_caps = [d.usable_capacity_bytes for d in tail_discs]
     else:
-        last_disc_remaining = 0
+        tail_discs = []
+        tail_caps = []
+    last_disc_remaining = sum(tail_caps)
 
     # Partial franchise remaining unallocated bytes (across entire library franchise)
     allocated_bytes_by_fid: dict[str, int] = {}
@@ -450,25 +477,42 @@ def compute_burn_plan(
         if 0 < alloc < franchise.total_size_bytes:
             partial_franchise_remaining[franchise.id] = franchise.total_size_bytes - alloc
 
-    # Unselected fitting suggestions that fit inside last_disc_remaining
+    # Unselected fitting suggestions that fit across remaining tail capacity (episode-safe)
     suggestions: list[UnselectedSuggestion] = []
+    fitting_franchise_ids: list[str] = []
+    fitting_season_ids: list[str] = []
     if last_disc_remaining > 0 and overflow_bytes == 0:
         for franchise in library.franchises:
+            non_empty_seasons = [s for s in franchise.seasons if not s.is_empty and s.episodes]
+            if not non_empty_seasons:
+                continue
+
+            for season in non_empty_seasons:
+                if season.id not in selected_set and _episodes_fit_tail(season.episodes, tail_caps):
+                    fitting_season_ids.append(season.id)
+
             if any(s.id in selected_set for s in franchise.seasons):
                 # Check unselected seasons of a partially selected franchise
-                for season in franchise.seasons:
-                    if season.id not in selected_set and not season.is_empty and 0 < season.total_size_bytes <= last_disc_remaining:
+                for season in non_empty_seasons:
+                    if season.id not in selected_set and _episodes_fit_tail(season.episodes, tail_caps):
+                        season_title = (
+                            season.folder_name
+                            if franchise.primary_title.lower() in season.folder_name.lower()
+                            else f"{franchise.primary_title} — {season.folder_name}"
+                        )
                         suggestions.append(
                             UnselectedSuggestion(
                                 target_type="season",
                                 target_id=season.id,
-                                title=season.folder_name,
+                                title=season_title,
                                 size_bytes=season.total_size_bytes,
                                 fit_ratio_percent=round((season.total_size_bytes / last_disc_remaining) * 100.0, 1),
                             )
                         )
             else:
-                if 0 < franchise.total_size_bytes <= last_disc_remaining:
+                all_eps = [ep for s in non_empty_seasons for ep in s.episodes]
+                if 0 < franchise.total_size_bytes <= last_disc_remaining and _episodes_fit_tail(all_eps, tail_caps):
+                    fitting_franchise_ids.append(franchise.id)
                     suggestions.append(
                         UnselectedSuggestion(
                             target_type="franchise",
@@ -479,7 +523,7 @@ def compute_burn_plan(
                         )
                     )
         suggestions.sort(key=lambda s: s.size_bytes, reverse=True)
-        suggestions = suggestions[:10]
+        suggestions = suggestions[:16]
 
     # Warnings
     warnings: list[str] = []
@@ -513,6 +557,8 @@ def compute_burn_plan(
         rest_of_library_bytes=rest_of_library,
         partial_franchise_remaining_bytes=partial_franchise_remaining,
         unselected_fitting_suggestions=suggestions,
+        fitting_franchise_ids=fitting_franchise_ids,
+        fitting_season_ids=fitting_season_ids,
         warnings=warnings,
     )
 
@@ -603,3 +649,280 @@ def suggest_combos(
             )
         ]
     return scored[:3]
+
+
+@dataclass
+class _RecommendUnit:
+    franchise: AnimeFranchise
+    seasons: list[SeasonEntry]
+    size_bytes: int
+    is_whole_franchise: bool
+
+
+def _build_recommend_units(
+    library: LibraryIndex,
+    selected_set: set[str],
+    max_budget: int,
+    allow_partial_franchise_seasons: bool,
+) -> list[_RecommendUnit]:
+    """
+    Build mutually-exclusive candidate units respecting franchise/season order:
+    - For franchises with some seasons already selected: offer the next contiguous unselected season(s).
+    - For unselected franchises: offer the whole franchise, plus (if allowed) contiguous season prefixes starting at index 0.
+    """
+    units: list[_RecommendUnit] = []
+    for fr in library.franchises:
+        non_empty = [s for s in fr.seasons if not s.is_empty and s.episodes]
+        if not non_empty:
+            continue
+
+        selected_in_fr = [s for s in non_empty if s.id in selected_set]
+        unselected_in_fr = [s for s in non_empty if s.id not in selected_set]
+        if not unselected_in_fr:
+            continue
+
+        if selected_in_fr:
+            # Offer the single next unselected season and all remaining unselected seasons
+            first_unselected = unselected_in_fr[0]
+            if 0 < first_unselected.total_size_bytes <= max_budget:
+                units.append(
+                    _RecommendUnit(
+                        franchise=fr,
+                        seasons=[first_unselected],
+                        size_bytes=first_unselected.total_size_bytes,
+                        is_whole_franchise=(len(unselected_in_fr) == 1),
+                    )
+                )
+            if len(unselected_in_fr) > 1:
+                rem_bytes = sum(s.total_size_bytes for s in unselected_in_fr)
+                if 0 < rem_bytes <= max_budget:
+                    units.append(
+                        _RecommendUnit(
+                            franchise=fr,
+                            seasons=list(unselected_in_fr),
+                            size_bytes=rem_bytes,
+                            is_whole_franchise=True,
+                        )
+                    )
+            continue
+
+        whole_bytes = sum(s.total_size_bytes for s in non_empty)
+        if 0 < whole_bytes <= max_budget:
+            units.append(
+                _RecommendUnit(
+                    franchise=fr,
+                    seasons=list(non_empty),
+                    size_bytes=whole_bytes,
+                    is_whole_franchise=True,
+                )
+            )
+        if allow_partial_franchise_seasons and len(non_empty) > 1:
+            # Contiguous prefix starting from the first season (S1, S1+S2, ...)
+            acc: list[SeasonEntry] = []
+            acc_bytes = 0
+            for s in non_empty[:-1]:
+                acc.append(s)
+                acc_bytes += s.total_size_bytes
+                if 0 < acc_bytes <= max_budget:
+                    units.append(
+                        _RecommendUnit(
+                            franchise=fr,
+                            seasons=list(acc),
+                            size_bytes=acc_bytes,
+                            is_whole_franchise=False,
+                        )
+                    )
+    return units
+
+
+def recommend_content_for_discs(
+    library: LibraryIndex,
+    discs: list[MediaType],
+    settings: AppSettings,
+    already_selected_season_ids: list[str] | None = None,
+    allow_partial_franchise_seasons: bool = False,
+    limit: int = 4,
+) -> list[RecommendedCompilation]:
+    """
+    Recommend optimal anime/season compilations to fill the chosen optical discs
+    without overflow, respecting episode boundaries and franchise contiguity.
+    """
+    if not discs:
+        return []
+
+    selected_init = list(already_selected_season_ids or [])
+    selected_set = set(selected_init)
+    base_plan = compute_burn_plan(
+        library=library,
+        selected_season_ids=selected_init,
+        discs=discs,
+        settings=settings,
+    )
+    if base_plan.overflow_bytes > 0:
+        return []
+
+    total_cap = base_plan.total_capacity_bytes
+    remaining_budget = max(0, total_cap - base_plan.total_selected_bytes)
+    if remaining_budget <= 0:
+        return []
+
+    units = _build_recommend_units(
+        library=library,
+        selected_set=selected_set,
+        max_budget=remaining_budget,
+        allow_partial_franchise_seasons=allow_partial_franchise_seasons,
+    )
+    if not units:
+        return []
+
+    def _greedy_candidates(ordered_units: list[_RecommendUnit], max_franchises_per_disc: int | None = None) -> list[list[_RecommendUnit]]:
+        combos: list[list[_RecommendUnit]] = []
+        max_total_franchises = (max_franchises_per_disc * len(discs)) if max_franchises_per_disc else None
+
+        for start_idx in range(min(len(ordered_units), 10)):
+            chosen: list[_RecommendUnit] = []
+            used_fids: set[str] = set()
+            used_bytes = 0
+            for u in ordered_units[start_idx:] + ordered_units[:start_idx]:
+                if u.franchise.id in used_fids:
+                    continue
+                if max_total_franchises is not None and (len(used_fids) + 1) > max_total_franchises:
+                    continue
+                if used_bytes + u.size_bytes <= remaining_budget:
+                    chosen.append(u)
+                    used_fids.add(u.franchise.id)
+                    used_bytes += u.size_bytes
+            if chosen:
+                combos.append(chosen)
+        return combos
+
+    # Generate diverse candidate pools
+    by_size_desc = sorted(
+        units,
+        key=lambda u: (1 if u.is_whole_franchise else 0, u.size_bytes),
+        reverse=True,
+    )
+    by_size_asc = sorted(
+        units,
+        key=lambda u: (0 if u.is_whole_franchise else 1, u.size_bytes),
+    )
+
+    # Best-fit 2-item and 3-item exact combinations for crisp DVD/BD pairings
+    raw_pools: list[tuple[Literal["max_fill", "top_up", "clean_cover", "compact_pack"], list[_RecommendUnit]]] = []
+    default_strat: Literal["max_fill", "top_up", "clean_cover", "compact_pack"] = (
+        "top_up" if selected_set else "max_fill"
+    )
+
+    for grp in _greedy_candidates(by_size_desc):
+        raw_pools.append((default_strat, grp))
+    for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=2):
+        raw_pools.append(("top_up" if selected_set else "clean_cover", grp))
+    for grp in _greedy_candidates(by_size_asc):
+        raw_pools.append(("top_up" if selected_set else "compact_pack", grp))
+
+    # Pairwise search on top 25 largest units for near-100% fills
+    top_units = by_size_desc[:25]
+    pair_candidates: list[tuple[int, list[_RecommendUnit]]] = []
+    for i, u1 in enumerate(top_units):
+        if u1.size_bytes <= remaining_budget:
+            pair_candidates.append((u1.size_bytes, [u1]))
+        for u2 in top_units[i + 1 :]:
+            if u1.franchise.id == u2.franchise.id:
+                continue
+            tot = u1.size_bytes + u2.size_bytes
+            if tot <= remaining_budget:
+                pair_candidates.append((tot, [u1, u2]))
+    pair_candidates.sort(key=lambda x: x[0], reverse=True)
+    for _, grp in pair_candidates[:8]:
+        raw_pools.append(("top_up" if selected_set else "clean_cover", grp))
+
+    verified: list[tuple[float, RecommendedCompilation]] = []
+    seen_season_sets: set[frozenset[str]] = set()
+
+    for strat, chosen_units in raw_pools:
+        added_ids = [s.id for u in chosen_units for s in u.seasons]
+        merged_ids = list(dict.fromkeys([*selected_init, *added_ids]))
+        fkey = frozenset(merged_ids)
+        if fkey in seen_season_sets or not added_ids:
+            continue
+        seen_season_sets.add(fkey)
+
+        trial_plan = compute_burn_plan(
+            library=library,
+            selected_season_ids=merged_ids,
+            discs=discs,
+            settings=settings,
+        )
+        if trial_plan.overflow_bytes > 0:
+            continue
+
+        added_bytes = sum(u.size_bytes for u in chosen_units)
+        if added_bytes <= 0:
+            continue
+
+        fill_pct = round((trial_plan.total_allocated_bytes / total_cap) * 100.0, 1) if total_cap > 0 else 0.0
+        discs_used = sum(1 for d in trial_plan.discs if d.used_bytes > 0)
+        max_f_on_disc = max((len(d.distinct_franchises) for d in trial_plan.discs), default=0)
+        whole_bonus = sum(1 for u in chosen_units if u.is_whole_franchise)
+
+        # Build human-readable summary title
+        fr_names = list(dict.fromkeys(u.franchise.primary_title for u in chosen_units))
+        if selected_set:
+            label = f"Top-Up Pack (+{len(fr_names)} {'title' if len(fr_names) == 1 else 'titles'} · {fill_pct}% full)"
+        elif strat == "clean_cover" and max_f_on_disc <= 2:
+            label = f"Clean Cover Match ({len(fr_names)} {'title' if len(fr_names) == 1 else 'titles'} · {fill_pct}% full)"
+        elif strat == "compact_pack" and len(fr_names) >= 3:
+            label = f"Compact Multi-Title ({len(fr_names)} titles · {fill_pct}% full)"
+        else:
+            label = f"Best Capacity Fill ({len(fr_names)} {'title' if len(fr_names) == 1 else 'titles'} · {fill_pct}% full)"
+
+        notes: list[str] = []
+        if max_f_on_disc <= 2 and discs_used > 0:
+            notes.append("Fits single or dual-split Epson covers cleanly")
+        if any(not u.is_whole_franchise for u in chosen_units):
+            notes.append("Includes partial-franchise season selection")
+
+        rec = RecommendedCompilation(
+            id=f"rec_{uuid.uuid4().hex[:8]}",
+            title=label,
+            selected_season_ids=merged_ids,
+            added_season_ids=added_ids,
+            franchise_names=fr_names,
+            total_bytes=trial_plan.total_allocated_bytes,
+            added_bytes=added_bytes,
+            total_capacity_bytes=total_cap,
+            fill_percent=fill_pct,
+            remaining_bytes=trial_plan.total_remaining_bytes,
+            disc_count_used=discs_used,
+            strategy=strat,
+            notes=notes,
+        )
+        # Prefer high fill, clean covers (<= 2 franchises/disc), and complete franchises
+        rank_score = (
+            fill_pct * 100.0
+            + (150.0 if max_f_on_disc <= 2 else 0.0)
+            + whole_bonus * 25.0
+            - trial_plan.total_remaining_bytes / 1e9
+        )
+        verified.append((rank_score, rec))
+
+    verified.sort(key=lambda pair: pair[0], reverse=True)
+    # Keep diverse results by varying franchise sets & strategies
+    out: list[RecommendedCompilation] = []
+    seen_titles: set[tuple[str, ...]] = set()
+    for _, rec in verified:
+        sig = tuple(sorted(rec.franchise_names))
+        if sig in seen_titles and len(verified) > limit:
+            continue
+        seen_titles.add(sig)
+        out.append(rec)
+        if len(out) >= limit:
+            break
+    if len(out) < limit:
+        existing_ids = {r.id for r in out}
+        for _, rec in verified:
+            if rec.id not in existing_ids:
+                out.append(rec)
+                if len(out) >= limit:
+                    break
+    return out
