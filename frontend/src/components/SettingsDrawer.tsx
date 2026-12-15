@@ -35,9 +35,11 @@ export function SettingsDrawer({ open, onClose, onSaved }: SettingsDrawerProps) 
   const [tmdbKey, setTmdbKey] = useState("");
   const [testMsg, setTestMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [activeTab, setActiveTab] = useState<"settings" | "stats">("settings");
 
   useEffect(() => {
     if (!open) return;
+    setActiveTab("settings");
     api.getSettings().then((s) => {
       setSettings(s);
       setAnimeRoots(
@@ -133,8 +135,6 @@ export function SettingsDrawer({ open, onClose, onSaved }: SettingsDrawerProps) 
     const res = await api.testConnection(provider, key, fanartClientKey);
     setTestMsg(res.message);
   };
-
-  const [activeTab, setActiveTab] = useState<"settings" | "stats">("settings");
 
   const primaryWinRoot = (animeRoots[0]?.windows_host_root || "L:\\Anime\\Anime_1").replace(/\\+$/, "");
   const sampleTranslated = `${primaryWinRoot}\\Dandadan\\Dandadan - 01.mkv`;
