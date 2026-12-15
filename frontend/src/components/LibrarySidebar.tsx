@@ -338,7 +338,6 @@ export function LibrarySidebar({
                         src={artImageUrl(fr.id, "bg", true, artCacheBust)}
                         alt={fr.primary_title}
                         className="h-full w-full object-cover"
-                        loading="lazy"
                       />
                     ) : (
                       <ImageIcon className="h-4 w-4 text-[var(--ink-muted)]" />
