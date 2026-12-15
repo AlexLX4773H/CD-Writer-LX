@@ -24,6 +24,10 @@ def rescan_library(container: AppContainer = Depends(get_container)) -> LibraryI
     return container.get_library(force_scan=True)
 
 
+def _artwork_response(content: bytes, media_type: str) -> Response:
+    return Response(content=content, media_type=media_type, headers={"Cache-Control": "no-cache"})
+
+
 def _is_under(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -41,10 +45,10 @@ def serve_artwork_image(
     thumb: bool = Query(default=False),
     container: AppContainer = Depends(get_container),
 ) -> Response:
-    lib = container.get_library(force_scan=False)
     target_path_str: str | None = variant_path
 
     if not target_path_str:
+        lib = container.get_library(force_scan=False)
         for fr in lib.franchises:
             if franchise_id and fr.id != franchise_id and not season_id:
                 continue
@@ -72,23 +76,26 @@ def serve_artwork_image(
     if not any(_is_under(file_path, root) for root in allowed_roots) or not file_path.is_file():
         raise HTTPException(status_code=403, detail="Artwork path outside allowed directories")
 
+    raw = file_path.read_bytes()
+    full_type = "image/png" if kind == "logo" else "image/jpeg"
     if not thumb:
-        media_type = "image/png" if kind == "logo" else "image/jpeg"
-        return Response(content=file_path.read_bytes(), media_type=media_type)
+        return _artwork_response(raw, full_type)
 
-    with Image.open(file_path) as img:
-        max_dim = 400
-        if kind == "logo":
-            rgba = img.convert("RGBA")
-            rgba.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            max_dim = 400
             buf = io.BytesIO()
-            rgba.save(buf, format="PNG")
-            return Response(content=buf.getvalue(), media_type="image/png")
-        rgb = img.convert("RGB")
-        rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=85)
-        return Response(content=buf.getvalue(), media_type="image/jpeg")
+            if kind == "logo":
+                rgba = img.convert("RGBA")
+                rgba.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                rgba.save(buf, format="PNG")
+                return _artwork_response(buf.getvalue(), "image/png")
+            rgb = img.convert("RGB")
+            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            rgb.save(buf, format="JPEG", quality=85)
+            return _artwork_response(buf.getvalue(), "image/jpeg")
+    except Exception:
+        return _artwork_response(raw, full_type)
 
 
 @router.post("/media/art/{franchise_id}", response_model=ArtworkInfo)

@@ -290,7 +290,7 @@ export function LibrarySidebar({
       </div>
 
       {/* Franchise List */}
-      <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)] bg-[var(--bg-card)]">
+      <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)] bg-[var(--bg-card)]">
         {filteredAndSorted.length === 0 ? (
           <div className="p-8 text-center text-xs text-[var(--ink-muted)]">
             {library?.total_franchises === 0
@@ -311,6 +311,7 @@ export function LibrarySidebar({
                 : fr.total_size_bytes > 0 && fr.total_size_bytes <= lastDiscRemainingBytes);
             const hasFullArt = fr.has_poster && fr.has_logo;
             const isFetching = fetchingFranchiseIds?.has(fr.id) ?? false;
+            const posterPath = fr.seasons.find((s) => s.artwork.background_jpg)?.artwork.background_jpg;
 
             return (
               <div key={fr.id} className="bg-[var(--bg-card)]">
@@ -335,8 +336,15 @@ export function LibrarySidebar({
                   <div className="relative h-12 w-9 shrink-0 overflow-hidden rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] flex items-center justify-center">
                     {fr.has_poster ? (
                       <img
-                        src={artImageUrl(fr.id, "bg", true, artCacheBust)}
+                        src={artImageUrl(
+                          fr.id,
+                          "bg",
+                          true,
+                          artCacheBust,
+                          posterPath ? { variantPath: posterPath } : undefined
+                        )}
                         alt={fr.primary_title}
+                        loading="eager"
                         className="h-full w-full object-cover"
                       />
                     ) : (

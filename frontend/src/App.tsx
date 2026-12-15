@@ -63,6 +63,8 @@ export default function App() {
   } | null>(null);
   const [artCacheBust, setArtCacheBust] = useState(0);
   const [artJobs, setArtJobs] = useState<BulkFetchStatus[]>([]);
+  const artJobsRef = useRef(artJobs);
+  artJobsRef.current = artJobs;
 
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -171,18 +173,19 @@ export default function App() {
     const timer = setInterval(async () => {
       try {
         const latestList = await Promise.all(idsToPoll.map((jid) => api.getBulkJob(jid)));
-        let newlyFinished = false;
+        const previous = artJobsRef.current;
+        const savedWork = latestList.some((upd) => {
+          const oldJob = previous.find((job) => job.job_id === upd.job_id);
+          return (
+            oldJob?.status === "running" &&
+            upd.status !== "running" &&
+            (upd.succeeded > 0 || upd.completed > 0)
+          );
+        });
         setArtJobs((prev) =>
-          prev.map((oldJob) => {
-            const upd = latestList.find((item) => item.job_id === oldJob.job_id);
-            if (!upd) return oldJob;
-            if (oldJob.status === "running" && upd.status !== "running") {
-              newlyFinished = true;
-            }
-            return upd;
-          })
+          prev.map((oldJob) => latestList.find((item) => item.job_id === oldJob.job_id) ?? oldJob)
         );
-        if (newlyFinished) {
+        if (savedWork) {
           setArtCacheBust((n) => n + 1);
           const lib = await api.getLibrary();
           setLibrary(lib);

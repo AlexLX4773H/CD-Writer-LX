@@ -505,3 +505,67 @@ def test_candidates_lookup_runs_during_blocked_library_refresh(tmp_path: Path):
             assert job.status == "completed"
 
     asyncio.run(run())
+
+
+def test_failed_fribb_fetch_is_retried(tmp_path: Path):
+    """An empty Fribb failure must not stick; the next search can resolve TVDB."""
+    cfg = tmp_path / "config"
+    anime_root = tmp_path / "anime"
+    anime_root.mkdir()
+    store = AppStore(cfg / "app.db")
+    fr = _make_franchise(fid="fr_gokushufudou", title="Gokushufudou")
+    fribb_attempts = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "graphql.anilist.co" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "media": [
+                                {
+                                    "id": 125426,
+                                    "idMal": 43690,
+                                    "format": "TV",
+                                    "title": {"english": "Gokushufudou", "romaji": "Gokushufudou"},
+                                    "synonyms": [],
+                                    "coverImage": {"extraLarge": "https://img.example/ani.jpg"},
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        if "anime-list-full.json" in url:
+            fribb_attempts["n"] += 1
+            if fribb_attempts["n"] == 1:
+                return httpx.Response(500, json={"error": "unavailable"})
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "anilist_id": 125426,
+                        "mal_id": 43690,
+                        "thetvdb_id": "391005",
+                        "themoviedb_id": "112160",
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
+            first = await fetcher.get_candidates(fr, AppSettings())
+            assert first.resolved_ids.anilist_id == 125426
+            assert first.resolved_ids.tvdb_id is None
+            assert fetcher._fribb_by_anilist is None
+
+            second = await fetcher.get_candidates(fr, AppSettings())
+            assert second.resolved_ids.tvdb_id == 391005
+            assert second.resolved_ids.tmdb_id == 112160
+            assert fribb_attempts["n"] == 2
+
+    asyncio.run(run())

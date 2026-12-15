@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Layers, Loader2, Search, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
@@ -37,9 +37,11 @@ export function ArtworkPickerModal({
 
   const [selectedPosters, setSelectedPosters] = useState<ArtworkCandidate[]>([]);
   const [selectedLogos, setSelectedLogos] = useState<ArtworkCandidate[]>([]);
+  const requestSeq = useRef(0);
 
   const fetchCandidates = async (useOverrides = false, seasonOverride?: string) => {
     if (!franchise) return;
+    const seq = ++requestSeq.current;
     const activeSeason = seasonOverride !== undefined ? seasonOverride : targetSeasonId;
     setLoading(true);
     setError(null);
@@ -54,15 +56,17 @@ export function ArtworkPickerModal({
           : {}),
         seasonId: activeSeason || undefined,
       });
+      if (seq !== requestSeq.current) return;
       setData(res);
       const defaultPoster = res.posters.find((p) => p.is_textless) ?? res.posters[0];
       const defaultLogo = res.logos.find((l) => l.language === "en") ?? res.logos[0];
       setSelectedPosters(defaultPoster ? [defaultPoster] : []);
       setSelectedLogos(defaultLogo ? [defaultLogo] : []);
     } catch (err) {
+      if (seq !== requestSeq.current) return;
       setError(err instanceof Error ? err.message : "Failed to fetch candidates");
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   };
 

@@ -104,17 +104,29 @@ def _store_json_file(path: Path, data: object) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def _as_int(val: object) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return None
+
+
 def _index_fribb_items(raw_items: list) -> tuple[dict[int, dict], dict[int, dict]]:
     by_ani: dict[int, dict] = {}
     by_mal: dict[int, dict] = {}
     for item in raw_items:
         if not isinstance(item, dict):
             continue
-        ani = item.get("anilist_id")
-        mal = item.get("mal_id")
-        if isinstance(ani, int):
+        ani = _as_int(item.get("anilist_id"))
+        mal = _as_int(item.get("mal_id"))
+        if ani is not None:
             by_ani[ani] = item
-        if isinstance(mal, int):
+        if mal is not None:
             by_mal[mal] = item
     return (by_ani, by_mal)
 
@@ -147,6 +159,7 @@ class ArtworkFetcher:
         self._injected_client = client
         self._fribb_by_anilist: dict[int, dict] | None = None
         self._fribb_by_mal: dict[int, dict] | None = None
+        self._fribb_lock = asyncio.Lock()
         self.bulk_jobs: dict[str, BulkFetchStatus] = {}
         self._job_tasks: dict[str, asyncio.Task[None]] = {}
         self._cancelled_jobs: set[str] = set()
@@ -208,47 +221,55 @@ class ArtworkFetcher:
         return resp
 
     async def _ensure_fribb_map(self, client: httpx.AsyncClient) -> tuple[dict[int, dict], dict[int, dict]]:
-        if self._fribb_by_anilist is not None and self._fribb_by_mal is not None:
-            return (self._fribb_by_anilist, self._fribb_by_mal)
+        async with self._fribb_lock:
+            if self._fribb_by_anilist is not None and self._fribb_by_mal is not None:
+                return (self._fribb_by_anilist, self._fribb_by_mal)
 
-        cache_file = self.config_root / "cache" / "anime-list-full.json"
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        raw_items: list[dict] = []
+            cache_file = self.config_root / "cache" / "anime-list-full.json"
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            raw_items: list[dict] = []
 
-        stale = True
-        if cache_file.is_file():
-            age_days = (time.time() - cache_file.stat().st_mtime) / 86400.0
-            stale = age_days > 7.0
-            if not stale:
-                try:
-                    loaded = await asyncio.to_thread(_load_json_file, cache_file)
-                    raw_items = loaded if isinstance(loaded, list) else []
-                    if not raw_items:
-                        stale = True
-                except Exception:
-                    raw_items = []
-                    stale = True
-
-        if stale or not raw_items:
-            try:
-                resp = await self._request_with_retry(client, "GET", FRIBB_MAP_URL)
-                if resp.status_code == 200:
-                    data = await asyncio.to_thread(json.loads, resp.content)
-                    if isinstance(data, list):
-                        raw_items = data
-                        await asyncio.to_thread(_store_json_file, cache_file, data)
-            except Exception:
-                if cache_file.is_file() and not raw_items:
+            stale = True
+            if cache_file.is_file():
+                age_days = (time.time() - cache_file.stat().st_mtime) / 86400.0
+                stale = age_days > 7.0
+                if not stale:
                     try:
                         loaded = await asyncio.to_thread(_load_json_file, cache_file)
                         raw_items = loaded if isinstance(loaded, list) else []
+                        if not raw_items:
+                            stale = True
                     except Exception:
                         raw_items = []
+                        stale = True
 
-        by_ani, by_mal = await asyncio.to_thread(_index_fribb_items, raw_items)
-        self._fribb_by_anilist = by_ani
-        self._fribb_by_mal = by_mal
-        return (by_ani, by_mal)
+            if stale or not raw_items:
+                try:
+                    resp = await self._request_with_retry(
+                        client, "GET", FRIBB_MAP_URL, timeout=60.0
+                    )
+                    if resp.status_code == 200:
+                        data = await asyncio.to_thread(json.loads, resp.content)
+                        if isinstance(data, list) and data:
+                            raw_items = data
+                            await asyncio.to_thread(_store_json_file, cache_file, data)
+                except Exception:
+                    if cache_file.is_file() and not raw_items:
+                        try:
+                            loaded = await asyncio.to_thread(_load_json_file, cache_file)
+                            raw_items = loaded if isinstance(loaded, list) else []
+                        except Exception:
+                            raw_items = []
+
+            if not raw_items:
+                return ({}, {})
+
+            by_ani, by_mal = await asyncio.to_thread(_index_fribb_items, raw_items)
+            if not by_ani and not by_mal:
+                return ({}, {})
+            self._fribb_by_anilist = by_ani
+            self._fribb_by_mal = by_mal
+            return (by_ani, by_mal)
 
     async def _search_anilist(
         self, client: httpx.AsyncClient, query: str
@@ -396,15 +417,19 @@ class ArtworkFetcher:
             if (ids.tvdb_id is None or ids.tmdb_id is None) and (ids.anilist_id or ids.mal_id):
                 by_ani, by_mal = await self._ensure_fribb_map(client)
                 entry = None
-                if ids.anilist_id and ids.anilist_id in by_ani:
-                    entry = by_ani[ids.anilist_id]
-                elif ids.mal_id and ids.mal_id in by_mal:
-                    entry = by_mal[ids.mal_id]
+                anilist_key = _as_int(ids.anilist_id)
+                mal_key = _as_int(ids.mal_id)
+                if anilist_key is not None and anilist_key in by_ani:
+                    entry = by_ani[anilist_key]
+                elif mal_key is not None and mal_key in by_mal:
+                    entry = by_mal[mal_key]
                 if entry:
-                    if ids.tvdb_id is None and isinstance(entry.get("thetvdb_id"), int):
-                        ids.tvdb_id = entry["thetvdb_id"]
-                    if ids.tmdb_id is None and isinstance(entry.get("themoviedb_id"), int):
-                        ids.tmdb_id = entry["themoviedb_id"]
+                    tvdb_id = _as_int(entry.get("thetvdb_id"))
+                    tmdb_id = _as_int(entry.get("themoviedb_id"))
+                    if ids.tvdb_id is None and tvdb_id is not None:
+                        ids.tvdb_id = tvdb_id
+                    if ids.tmdb_id is None and tmdb_id is not None:
+                        ids.tmdb_id = tmdb_id
 
             # Step 3: TMDB search fallback for new seasonal anime
             if settings.tmdb_api_key and (ids.tmdb_id is None or (not is_movie and ids.tvdb_id is None)):
