@@ -2,15 +2,14 @@ name: cd-writer-lx
 
 services:
   cd-writer-lx:
-    image: cd-writer-lx:latest
-    # Builds directly from this repo's Dockerfile when deployed via CLI:
-    #   docker compose -f docker-compose.casaos.yml up -d --build
-    # If importing via CasaOS Web UI ("Custom Install -> Import"), first run:
-    #   docker build -t cd-writer-lx:latest .
-    # on your Ubuntu server, and remove the 3-line `build:` block below before pasting.
-    build:
-      context: .
-      dockerfile: Dockerfile
+    # Pre-built multi-arch image (amd64 + arm64) published automatically to GitHub Container Registry
+    # by .github/workflows/docker-publish.yml. Paste this entire file directly into CasaOS:
+    #   App Store -> Custom Install -> Import
+    # Note: After the first workflow run on GitHub, make sure the `cd-writer-lx` GHCR package
+    # visibility is set to Public once under GitHub -> Packages -> Package settings (or run
+    # `docker login ghcr.io` on the CasaOS host). For local source builds, use docker-compose.yml.
+    image: ghcr.io/alexlx4773h/cd-writer-lx:latest
+    pull_policy: always
     container_name: cd-writer-lx
     restart: unless-stopped
     ports:
@@ -18,18 +17,18 @@ services:
         published: "12131"
         protocol: tcp
     environment:
-      - TZ=${TZ:-Asia/Kolkata}
+      - TZ=Asia/Kolkata
       - ANIME_CONTAINER_ROOT=/media/anime
       # Windows host/mapped-drive path corresponding to /sg1/Share1sg/Anime/Anime_1 for CDBurnerXP .dxp exports.
       # Change to e.g. \\<SERVER-IP>\Share1sg\Anime\Anime_1 if not mapped to L:\ (or edit in the Web UI Settings drawer).
       - 'WINDOWS_HOST_ROOT=L:\Anime\Anime_1'
-      - ANIME_EXTRA_ROOTS=${ANIME_EXTRA_ROOTS:-}
+      - ANIME_EXTRA_ROOTS=
       - EXPORT_CONTAINER_ROOT=/exports
       - CONFIG_CONTAINER_ROOT=/config
-      # Optional artwork API keys (leave blank to configure later in the Web UI Settings drawer)
-      - FANART_TV_API_KEY=${FANART_TV_API_KEY:-}
-      - FANART_TV_CLIENT_KEY=${FANART_TV_CLIENT_KEY:-}
-      - TMDB_API_KEY=${TMDB_API_KEY:-}
+      # Optional artwork API keys (leave blank to use any repo Actions secrets baked into the image or configure in the Web UI Settings drawer)
+      - FANART_TV_API_KEY=
+      - FANART_TV_CLIENT_KEY=
+      - TMDB_API_KEY=
     volumes:
       # Primary anime directory on your Ubuntu / CasaOS server -> /media/anime
       # Mounted :rw strictly for opt-in additive cd/ artwork & export creation.

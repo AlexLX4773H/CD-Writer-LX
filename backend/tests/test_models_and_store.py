@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 
-from app.config import MEDIA_SPECS, resolve_non_destructive_cd_target
+from app.config import MEDIA_SPECS, get_env_api_keys, resolve_non_destructive_cd_target
 from app.db.store import AppStore, SettingsUpdateRequest
 from app.models.cover import CoverConfig
 from app.models.library import AnimeFranchise, EpisodeItem, ExternalIds, LibraryIndex, SeasonEntry
+from app.services.artwork_fetcher import _redact_secrets
 
 
 def test_single_layer_media_specs_only():
@@ -111,3 +113,107 @@ def test_non_destructive_cd_target_never_overwrites_or_escapes(tmp_path: Path):
     outside = tmp_path / "outside"
     outside.mkdir()
     assert resolve_non_destructive_cd_target(anime_root, outside, "x.jpg") is None
+
+
+def test_build_api_keys_fallback_and_runtime_override(tmp_path: Path, monkeypatch):
+    build_file = tmp_path / "build_api_keys.json"
+    build_file.write_text(
+        json.dumps(
+            {
+                "fanart_tv_api_key": "baked-fanart",
+                "fanart_tv_client_key": "baked-client",
+                "tmdb_api_key": "baked-tmdb",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Empty compose env strings must still fall back to baked build defaults
+    monkeypatch.setenv("FANART_TV_API_KEY", "")
+    monkeypatch.setenv("FANART_TV_CLIENT_KEY", "  ")
+    monkeypatch.delenv("TMDB_API_KEY", raising=False)
+    keys = get_env_api_keys(build_keys_path=build_file)
+    assert keys == {
+        "fanart_tv_api_key": "baked-fanart",
+        "fanart_tv_client_key": "baked-client",
+        "tmdb_api_key": "baked-tmdb",
+    }
+
+    # Explicit non-empty runtime env overrides baked value
+    monkeypatch.setenv("TMDB_API_KEY", "runtime-tmdb")
+    keys2 = get_env_api_keys(build_keys_path=build_file)
+    assert keys2["tmdb_api_key"] == "runtime-tmdb"
+    assert keys2["fanart_tv_api_key"] == "baked-fanart"
+
+    # Missing build file returns empty strings cleanly when runtime env is unset
+    monkeypatch.delenv("TMDB_API_KEY", raising=False)
+    assert get_env_api_keys(build_keys_path=tmp_path / "missing.json") == {
+        "fanart_tv_api_key": "",
+        "fanart_tv_client_key": "",
+        "tmdb_api_key": "",
+    }
+
+
+def test_default_baked_keys_never_exposed_in_public_settings_or_db(tmp_path: Path, monkeypatch):
+    build_file = tmp_path / "build_api_keys.json"
+    build_file.write_text(
+        json.dumps(
+            {
+                "fanart_tv_api_key": "baked-fanart-9876",
+                "fanart_tv_client_key": "baked-client-5432",
+                "tmdb_api_key": "baked-tmdb-1111",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("app.config._BUILD_API_KEYS_FILE", build_file)
+    monkeypatch.setenv("FANART_TV_API_KEY", "")
+    monkeypatch.setenv("FANART_TV_CLIENT_KEY", "")
+    monkeypatch.setenv("TMDB_API_KEY", "")
+
+    store = AppStore(tmp_path / "app.db")
+
+    # Internal settings still resolve baked keys for artwork fetching
+    internal = store.get_settings()
+    assert internal.fanart_tv_api_key == "baked-fanart-9876"
+    assert internal.fanart_tv_client_key == "baked-client-5432"
+    assert internal.tmdb_api_key == "baked-tmdb-1111"
+
+    # Public settings MUST NOT expose or indicate baked default keys
+    pub = store.get_public_settings()
+    assert pub.has_fanart_tv_api_key is False
+    assert pub.has_fanart_tv_client_key is False
+    assert pub.has_tmdb_api_key is False
+    assert pub.fanart_tv_api_key_masked == ""
+    assert pub.fanart_tv_client_key_masked == ""
+    assert pub.tmdb_api_key_masked == ""
+    assert "baked-" not in pub.model_dump_json()
+
+    # Updating unrelated settings must NEVER write baked default keys into SQLite
+    store.update_settings(SettingsUpdateRequest(safety_margin_percent=3.0))
+    raw_stored = store._load_stored_settings_dict()
+    assert raw_stored["fanart_tv_api_key"] == ""
+    assert raw_stored["fanart_tv_client_key"] == ""
+    assert raw_stored["tmdb_api_key"] == ""
+    pub_after_unrelated = store.get_public_settings()
+    assert pub_after_unrelated.has_fanart_tv_api_key is False
+    assert pub_after_unrelated.has_tmdb_api_key is False
+
+    # Entering a user's own key exposes ONLY that user key (masked), leaving untouched keys hidden
+    store.update_settings(SettingsUpdateRequest(fanart_tv_api_key="my-own-key-7777"))
+    pub_after_user = store.get_public_settings()
+    assert pub_after_user.has_fanart_tv_api_key is True
+    assert pub_after_user.fanart_tv_api_key_masked == "••••7777"
+    assert pub_after_user.has_fanart_tv_client_key is False
+    assert pub_after_user.fanart_tv_client_key_masked == ""
+    assert pub_after_user.has_tmdb_api_key is False
+    assert pub_after_user.tmdb_api_key_masked == ""
+
+    # Error redaction strips URL api_key params and literal secret values
+    err = _redact_secrets(
+        "Request failed for https://api.themoviedb.org/3/tv/1?api_key=baked-tmdb-1111&lang=en using baked-fanart-9876",
+        internal,
+    )
+    assert "baked-tmdb-1111" not in err
+    assert "baked-fanart-9876" not in err
+    assert "api_key=[REDACTED]" in err

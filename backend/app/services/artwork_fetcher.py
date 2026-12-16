@@ -96,6 +96,16 @@ def _slugify(val: str) -> str:
     return slug[:60] or "anime"
 
 
+def _redact_secrets(text: str, settings: AppSettings | None = None) -> str:
+    """Strip any API key query params or literal secret values from error/warning strings."""
+    cleaned = re.sub(r"(?i)(api[_-]?key|client[_-]?key)=([^\s&'\"<>]+)", r"\1=[REDACTED]", text)
+    if settings is not None:
+        for secret in (settings.fanart_tv_api_key, settings.fanart_tv_client_key, settings.tmdb_api_key):
+            if secret:
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
 def _load_json_file(path: Path) -> object:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -965,7 +975,7 @@ class ArtworkFetcher:
                 await self._refresh_library_after_cancel(on_library_refresh)
         except Exception as exc:
             job.failed = 1
-            job.errors.append(f"{job.current_anime or franchise.primary_title}: {exc}")
+            job.errors.append(_redact_secrets(f"{job.current_anime or franchise.primary_title}: {exc}", settings))
             job.status = "failed"
         finally:
             job.current_anime = None
@@ -1053,7 +1063,7 @@ class ArtworkFetcher:
                     raise
                 except Exception as exc:
                     job.failed += 1
-                    job.errors.append(f"{job.current_anime}: {exc}")
+                    job.errors.append(_redact_secrets(f"{job.current_anime}: {exc}", settings))
                     job.completed += 1
                 if on_library_refresh is not None and (idx % 5 == 0 or idx == len(targets)):
                     await self._refresh_library(on_library_refresh)
@@ -1081,7 +1091,7 @@ class ArtworkFetcher:
             job.current_season_id = None
             job.active_franchise_ids = []
             job.status = "failed"
-            job.errors.append(str(exc))
+            job.errors.append(_redact_secrets(str(exc), settings))
         finally:
             self._job_tasks.pop(job_id, None)
             self._cancelled_jobs.discard(job_id)

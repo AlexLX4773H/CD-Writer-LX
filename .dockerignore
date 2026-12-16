@@ -1,8 +1,11 @@
 .git
+.github/
 .gitignore
 .env
 .env.*
 !.env.example
+build_api_keys.json
+backend/build_api_keys.json
 README.md
 PROGRESS.md
 docs/

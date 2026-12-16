@@ -14,6 +14,7 @@ from app.config import (
     MediaType,
     get_env_anime_roots,
     get_env_api_keys,
+    get_user_env_api_keys,
     get_windows_host_root,
 )
 from app.models.cover import CoverConfig, PrintMediaPreset
@@ -105,6 +106,9 @@ class SettingsUpdateRequest(BaseModel):
     tmdb_api_key: str | None = None
 
 
+_API_KEY_FIELDS = ("fanart_tv_api_key", "fanart_tv_client_key", "tmdb_api_key")
+
+
 def _mask_secret(value: str) -> str:
     if not value:
         return ""
@@ -161,13 +165,19 @@ class AppStore:
                 """
             )
 
-    def has_custom_anime_roots(self) -> bool:
+    def _load_stored_settings_dict(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT value_json FROM settings WHERE key = 'app_settings'").fetchone()
             if not row:
-                return False
-            stored = json.loads(row["value_json"])
-            return bool(stored.get("_custom_anime_roots"))
+                return {}
+            try:
+                parsed = json.loads(row["value_json"])
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+
+    def has_custom_anime_roots(self) -> bool:
+        return bool(self._load_stored_settings_dict().get("_custom_anime_roots"))
 
     def get_settings(self) -> AppSettings:
         env_keys = get_env_api_keys()
@@ -176,31 +186,35 @@ class AppStore:
             fanart_tv_client_key=env_keys["fanart_tv_client_key"],
             tmdb_api_key=env_keys["tmdb_api_key"],
         )
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT value_json FROM settings WHERE key = 'app_settings'").fetchone()
-            if not row:
-                return default
-            stored = json.loads(row["value_json"])
-            merged = default.model_dump()
-            for k, v in stored.items():
-                if k == "_custom_anime_roots":
-                    continue
-                if k in {"fanart_tv_api_key", "fanart_tv_client_key", "tmdb_api_key"}:
-                    # Prefer explicit non-empty DB value; fallback to env
-                    if v:
-                        merged[k] = v
-                elif k == "anime_roots":
-                    if isinstance(v, list) and len(v) > 0:
-                        merged[k] = v
-                elif k == "print_presets":
-                    if isinstance(v, list) and len(v) > 0:
-                        merged[k] = v
-                else:
+        stored = self._load_stored_settings_dict()
+        if not stored:
+            return default
+        merged = default.model_dump()
+        for k, v in stored.items():
+            if k == "_custom_anime_roots":
+                continue
+            if k in _API_KEY_FIELDS:
+                # Prefer explicit non-empty DB value; fallback to runtime env / build default
+                if v:
                     merged[k] = v
-            return AppSettings.model_validate(merged)
+            elif k in {"anime_roots", "print_presets"}:
+                if isinstance(v, list) and len(v) > 0:
+                    merged[k] = v
+            else:
+                merged[k] = v
+        return AppSettings.model_validate(merged)
 
     def get_public_settings(self) -> SettingsPublicResponse:
         s = self.get_settings()
+        stored = self._load_stored_settings_dict()
+        user_env = get_user_env_api_keys()
+        # Never expose or indicate built-in/default API keys in Settings or public API responses;
+        # only report keys the user explicitly entered in Settings or supplied at runtime.
+        user_fanart = str(stored.get("fanart_tv_api_key") or "").strip() or user_env["fanart_tv_api_key"]
+        user_fanart_client = (
+            str(stored.get("fanart_tv_client_key") or "").strip() or user_env["fanart_tv_client_key"]
+        )
+        user_tmdb = str(stored.get("tmdb_api_key") or "").strip() or user_env["tmdb_api_key"]
         return SettingsPublicResponse(
             windows_host_root=s.windows_host_root,
             anime_roots=s.anime_roots,
@@ -220,18 +234,22 @@ class AppStore:
             save_multiple_art_variants=s.save_multiple_art_variants,
             print_presets=s.print_presets,
             default_print_preset_id=s.default_print_preset_id,
-            has_fanart_tv_api_key=bool(s.fanart_tv_api_key),
-            has_fanart_tv_client_key=bool(s.fanart_tv_client_key),
-            has_tmdb_api_key=bool(s.tmdb_api_key),
-            fanart_tv_api_key_masked=_mask_secret(s.fanart_tv_api_key),
-            fanart_tv_client_key_masked=_mask_secret(s.fanart_tv_client_key),
-            tmdb_api_key_masked=_mask_secret(s.tmdb_api_key),
+            has_fanart_tv_api_key=bool(user_fanart),
+            has_fanart_tv_client_key=bool(user_fanart_client),
+            has_tmdb_api_key=bool(user_tmdb),
+            fanart_tv_api_key_masked=_mask_secret(user_fanart),
+            fanart_tv_client_key_masked=_mask_secret(user_fanart_client),
+            tmdb_api_key_masked=_mask_secret(user_tmdb),
         )
 
     def update_settings(self, update: SettingsUpdateRequest) -> AppSettings:
         current = self.get_settings()
-        was_custom_roots = self.has_custom_anime_roots()
+        stored = self._load_stored_settings_dict()
+        was_custom_roots = bool(stored.get("_custom_anime_roots"))
         data = current.model_dump()
+        # Never persist baked/default API keys into SQLite; only keep keys explicitly entered by user.
+        for key in _API_KEY_FIELDS:
+            data[key] = str(stored.get(key) or "").strip()
         patch = update.model_dump(exclude_unset=True)
         for key, value in patch.items():
             if value is None:
@@ -310,7 +328,7 @@ class AppStore:
                 """,
                 (json.dumps(payload_dict), _utc_now_iso()),
             )
-        return updated
+        return self.get_settings()
 
     def get_library_cache(self) -> LibraryIndex | None:
         with self._lock, self._connect() as conn:

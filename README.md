@@ -103,6 +103,18 @@ CD Writer LX/
 
 ---
 
+## CasaOS Quick Install (GitHub Container Registry)
+
+Every push to `main` triggers [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml), which runs backend tests + frontend build, smoke-tests the container, and publishes a multi-arch (`linux/amd64`, `linux/arm64`) image to `ghcr.io/alexlx4773h/cd-writer-lx:latest`.
+
+1. **Optional repository API key secrets:** If you set `FANART_TV_API_KEY`, `FANART_TV_CLIENT_KEY`, and/or `TMDB_API_KEY` under GitHub **Settings → Secrets and variables → Actions → Repository secrets**, the workflow bakes them in as build-time defaults (used whenever CasaOS leaves those env fields blank, and overridden if you set non-empty values in CasaOS or the Web UI Settings drawer).
+   > **Security warning:** Any API keys baked into the Docker image can be read by anyone who pulls that image. Keep the `cd-writer-lx` GHCR package **Private** (GHCR's default, pulling via `docker login ghcr.io` on your CasaOS host) if you set repo secrets; if you switch the GHCR package to **Public**, leave repo secrets unset and configure keys at runtime in CasaOS or the Web UI instead.
+2. **Package visibility / auth:** New GHCR packages default to **Private**. Either run `docker login ghcr.io -u AlexLX4773H` (with a `read:packages` token) on your CasaOS host once, or—only if no secrets are baked in—change the package visibility to **Public** under GitHub **Packages** → `cd-writer-lx` → **Package settings**.
+3. **Import into CasaOS:** Open CasaOS Web UI → **App Store** → **Custom Install** → **Import**, paste [`docker-compose.casaos.yml`](docker-compose.casaos.yml) (configured with `pull_policy: always`), adjust volume/Windows paths if needed, and click **Install**.
+4. **Local source builds:** Use [`docker-compose.yml`](docker-compose.yml) with `docker compose up -d --build`.
+
+---
+
 ## License
 
 Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) for the full license text.

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -179,4 +181,5 @@ async def test_api_connection(payload: TestConnectionRequest) -> dict[str, objec
                 return {"ok": False, "message": f"TMDB returned HTTP {resp.status_code}"}
             return {"ok": False, "message": f"Unknown provider: {payload.provider}"}
         except Exception as exc:
-            return {"ok": False, "message": f"Connection error: {exc}"}
+            safe_msg = re.sub(r"(?i)(api[_-]?key|client[_-]?key)=([^\s&'\"<>]+)", r"\1=[REDACTED]", str(exc)).replace(key, "[REDACTED]")
+            return {"ok": False, "message": f"Connection error: {safe_msg}"}

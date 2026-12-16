@@ -10,8 +10,10 @@ from typing import Literal
 from dotenv import load_dotenv
 
 # Load workspace .env if present (never overrides explicit env vars, and skipped during pytest)
+_APP_BASE_DIR = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ENV_FILE = _REPO_ROOT / ".env"
+_BUILD_API_KEYS_FILE = _APP_BASE_DIR / "build_api_keys.json"
 if _ENV_FILE.exists() and "pytest" not in sys.modules and not os.getenv("PYTEST_CURRENT_TEST"):
     load_dotenv(_ENV_FILE, override=False)
 
@@ -142,11 +144,45 @@ def get_config_container_root() -> Path:
     return Path(os.getenv("CONFIG_CONTAINER_ROOT", default))
 
 
-def get_env_api_keys() -> dict[str, str]:
+def get_user_env_api_keys() -> dict[str, str]:
+    """Return only explicit non-empty runtime environment API keys (excluding build defaults)."""
     return {
         "fanart_tv_api_key": os.getenv("FANART_TV_API_KEY", "").strip(),
         "fanart_tv_client_key": os.getenv("FANART_TV_CLIENT_KEY", "").strip(),
         "tmdb_api_key": os.getenv("TMDB_API_KEY", "").strip(),
+    }
+
+
+def _load_build_api_keys(build_keys_path: Path | None = None) -> dict[str, str]:
+    """Load optional build-time default API keys injected during container build."""
+    default_path = _APP_BASE_DIR / "build_api_keys.json"
+    path = build_keys_path or _BUILD_API_KEYS_FILE
+    if path == default_path and ("pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST")):
+        return {}
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: str(raw.get(key) or "").strip()
+        for key in ("fanart_tv_api_key", "fanart_tv_client_key", "tmdb_api_key")
+    }
+
+
+def get_env_api_keys(build_keys_path: Path | None = None) -> dict[str, str]:
+    user_env = get_user_env_api_keys()
+    build_defaults = _load_build_api_keys(build_keys_path)
+    return {
+        "fanart_tv_api_key": user_env["fanart_tv_api_key"]
+        or build_defaults.get("fanart_tv_api_key", ""),
+        "fanart_tv_client_key": user_env["fanart_tv_client_key"]
+        or build_defaults.get("fanart_tv_client_key", ""),
+        "tmdb_api_key": user_env["tmdb_api_key"]
+        or build_defaults.get("tmdb_api_key", ""),
     }
 
 
