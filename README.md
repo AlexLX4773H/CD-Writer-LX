@@ -5,11 +5,11 @@
 It scans your local collection, fetches missing high-resolution posters and transparent clearlogos, computes episode-safe and franchise-contiguous disc layouts with live capacity tracking, and exports native Windows **CDBurnerXP (`.dxp`)** burn projects alongside **Epson Photo+ (`.etdx`)** disc label files.
 
 > [!NOTE]
-> **Project Status:** Initial repository setup & architecture planning phase. Complete technical specifications live in [`docs/`](docs/00_MASTER_PLAN.md); backend, frontend, and Docker implementation will follow the milestones in [`docs/06_DOCKER_AND_BUILD_TASKS.md`](docs/06_DOCKER_AND_BUILD_TASKS.md).
+> Run it with Docker on Windows or Linux. See [Run on Windows or Linux](#run-on-windows-or-linux). Specifications live in [`docs/`](docs/00_MASTER_PLAN.md).
 
 ---
 
-## Key Planned Features
+## Features
 
 ### 1. Single-Layer Optical Media Only
 - **CD-R (700 MB)** — Default usable limit: `700,000,000 B` (~667.6 MiB)
@@ -43,14 +43,14 @@ Resolves external IDs via **AniList GraphQL** (using both primary and alternate 
 
 ---
 
-## Planned Tech Stack
+## Tech Stack
 
 | Layer | Technology |
 | :--- | :--- |
 | **Backend API** | Python 3.12, FastAPI, Pydantic v2, Uvicorn, `httpx`, SQLite |
 | **Image & Color Processing** | Pillow (`PIL`), NumPy |
 | **Frontend UI** | React 18, TypeScript, Vite, Tailwind CSS, Lucide Icons, HTML5 `<canvas>` |
-| **Deployment** | Multi-stage Docker (`node:20-alpine` → `python:3.12-slim`), single container on port `8080` |
+| **Deployment** | Multi-stage Docker (`node:20-alpine` → `python:3.12-slim`). The container listens on `8080`; Compose publishes it on host port `12131`. |
 
 ---
 
@@ -71,18 +71,14 @@ The complete engineering plan is organized under [`docs/`](docs/00_MASTER_PLAN.m
 
 ---
 
-## Target Repository Structure
-
-Once all milestones in [`docs/06_DOCKER_AND_BUILD_TASKS.md`](docs/06_DOCKER_AND_BUILD_TASKS.md) are implemented, the repository will follow this layout:
+## Repository Structure
 
 ```text
 CD Writer LX/
 ├── Dockerfile
-├── docker-compose.yml
+├── docker-compose.yml              # Local source build (Windows or Linux)
+├── docker-compose.casaos.yml       # Pre-built image for CasaOS
 ├── .env.example
-├── .gitignore
-├── LICENSE
-├── README.md
 ├── docs/                           # Architecture & specification documents (00–07)
 ├── backend/                        # FastAPI service, scanner, planner, .dxp/.etdx generators & tests
 └── frontend/                       # React + TypeScript + Vite + Tailwind web UI
@@ -90,16 +86,69 @@ CD Writer LX/
 
 ---
 
-## Implementation Roadmap
+## Run on Windows or Linux
 
-1. **Milestone 1:** Project scaffolding, configuration, SQLite persistence, and Pydantic data models.
-2. **Milestone 2:** Structured folder-name parser, natural episode parser/sorter, directory scanner, and parser tests.
-3. **Milestone 3:** Single-layer disc planner engine, combo recommender, and packing tests.
-4. **Milestone 4:** CDBurnerXP `.dxp` XML generator and Windows path translation tests.
-5. **Milestone 5:** PNG logo color extractor and Epson Photo+ `.etdx` generator (`DL_001` & `DL_007`).
-6. **Milestone 6:** Automated artwork fetcher (AniList, Fribb ID map, Fanart.tv, TMDB) and bulk fetch job.
-7. **Milestone 7:** FastAPI REST routers and React/Tailwind interactive workspace + Canvas cover studio.
-8. **Milestone 8:** Multi-stage Docker packaging, `docker-compose.yml`, and end-to-end verification.
+You need [Docker Desktop](https://docs.docker.com/desktop/) on Windows, or Docker Engine with the Compose plugin on Linux (`docker compose`, the space form). Open a terminal in this repository.
+
+Copy the example env file once, then set the two path variables:
+
+| Variable | What it is |
+| :--- | :--- |
+| `ANIME_HOST_DIR` | Folder on **this** machine that Docker mounts as `/media/anime`. Use forward slashes. |
+| `WINDOWS_HOST_ROOT` | Path **CDBurnerXP on Windows** should see for that same library. Use backslashes. On a Linux server this is still a Windows drive or UNC path, because `.dxp` files are opened on Windows. |
+
+Optional artwork keys (`FANART_TV_API_KEY`, `FANART_TV_CLIENT_KEY`, `TMDB_API_KEY`) can stay blank. AniList works without a key, and keys can also be set later in the Web UI Settings drawer.
+
+### Windows (PowerShell)
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Edit `.env`:
+
+```text
+ANIME_HOST_DIR=L:/Anime/Anime_1
+WINDOWS_HOST_ROOT=L:\Anime\Anime_1
+```
+
+Start it (Docker Desktop must be running):
+
+```powershell
+docker compose up -d --build
+```
+
+Open **http://localhost:12131**.
+
+`L:` in the examples matches the default in `docker-compose.yml`. Point both variables at whatever drive actually holds the collection. If that library is a mapped network drive, Docker Desktop has to be allowed to see it (Settings → Resources → File sharing).
+
+### Linux
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env`. `ANIME_HOST_DIR` is a path on the Linux host. `WINDOWS_HOST_ROOT` is the path the Windows PC uses for those same files (mapped drive or UNC):
+
+```text
+ANIME_HOST_DIR=/sg1/Share1sg/Anime/Anime_1
+WINDOWS_HOST_ROOT=L:\Anime\Anime_1
+```
+
+```bash
+docker compose up -d --build
+```
+
+Open **http://localhost:12131** (or `http://<server-ip>:12131` from another machine).
+
+### Useful commands (both)
+
+```bash
+docker compose logs -f
+docker compose down
+```
+
+Generated `.dxp` and `.etdx` files land in `./exports` unless you set `EXPORTS_HOST_DIR`. Settings and the SQLite database stay in `./config`.
 
 ---
 
@@ -111,7 +160,7 @@ Every push to `main` triggers [`.github/workflows/docker-publish.yml`](.github/w
    > **Security warning:** Any API keys baked into the Docker image can be read by anyone who pulls that image. Keep the `cd-writer-lx` GHCR package **Private** (GHCR's default, pulling via `docker login ghcr.io` on your CasaOS host) if you set repo secrets; if you switch the GHCR package to **Public**, leave repo secrets unset and configure keys at runtime in CasaOS or the Web UI instead.
 2. **Package visibility / auth:** New GHCR packages default to **Private**. Either run `docker login ghcr.io -u AlexLX4773H` (with a `read:packages` token) on your CasaOS host once, or—only if no secrets are baked in—change the package visibility to **Public** under GitHub **Packages** → `cd-writer-lx` → **Package settings**.
 3. **Import into CasaOS:** Open CasaOS Web UI → **App Store** → **Custom Install** → **Import**, paste [`docker-compose.casaos.yml`](docker-compose.casaos.yml) (configured with `pull_policy: always`), adjust volume/Windows paths if needed, and click **Install**.
-4. **Local source builds:** Use [`docker-compose.yml`](docker-compose.yml) with `docker compose up -d --build`.
+4. **Local source builds:** Follow [Run on Windows or Linux](#run-on-windows-or-linux) (`docker compose up -d --build`).
 
 ---
 
