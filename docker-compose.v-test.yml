@@ -1,0 +1,25 @@
+services:
+  cd-writer-lx-v-test:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cd-writer-lx-v-test
+    ports:
+      - "12132:8080"
+    environment:
+      - TZ=${TZ:-Asia/Kolkata}
+      - ANIME_CONTAINER_ROOT=/media/anime
+      - 'WINDOWS_HOST_ROOT=V:\Anime\Anime_1'
+      - ANIME_EXTRA_ROOTS=
+      - EXPORT_CONTAINER_ROOT=/exports
+      - CONFIG_CONTAINER_ROOT=/config
+      - FANART_TV_API_KEY=${FANART_TV_API_KEY:-}
+      - FANART_TV_CLIENT_KEY=${FANART_TV_CLIENT_KEY:-}
+      - TMDB_API_KEY=${TMDB_API_KEY:-}
+    volumes:
+      # Hardcoded to V:/Anime/Anime_1 (ignores ANIME_HOST_DIR in .env) as read-only for safe mount testing.
+      # Change :ro to :rw only if you also want to test additive cd/ writes on V:\.
+      - V:/Anime/Anime_1:/media/anime:ro
+      # /config and /exports are intentionally NOT bind-mounted here so this test
+      # will not touch your existing config/app.db or exports/ directory.
