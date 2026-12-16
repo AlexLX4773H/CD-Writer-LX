@@ -103,6 +103,14 @@ export function LibrarySidebar({
     return Array.from(set).sort();
   }, [library]);
 
+  const fitsWholeFranchise = useMemo(
+    () => (fr: AnimeFranchise) =>
+      fittingFrSet
+        ? fittingFrSet.has(fr.id)
+        : fr.total_size_bytes > 0 && fr.total_size_bytes <= lastDiscRemainingBytes,
+    [fittingFrSet, lastDiscRemainingBytes]
+  );
+
   const filteredAndSorted = useMemo(() => {
     if (!library) return [];
     const q = search.trim().toLowerCase();
@@ -118,12 +126,19 @@ export function LibrarySidebar({
       if (artFilter === "has_art" && !hasFullArt) return false;
       if (artFilter === "missing_art" && hasFullArt) return false;
       if (artFilter === "fits") {
-        const anySelected = fr.seasons.some((s) => selectedSeasonIds.has(s.id));
-        const fitsFranchise = fittingFrSet
-          ? fittingFrSet.has(fr.id) || fr.seasons.some((s) => !s.is_empty && fittingSnSet?.has(s.id))
-          : fr.total_size_bytes > 0 && fr.total_size_bytes <= lastDiscRemainingBytes;
-        if (anySelected || !fitsFranchise) {
-          return false;
+        const nonEmptySeasons = fr.seasons.filter((s) => !s.is_empty);
+        const selectedCount = nonEmptySeasons.filter((s) => selectedSeasonIds.has(s.id)).length;
+        const allSelected = nonEmptySeasons.length > 0 && selectedCount === nonEmptySeasons.length;
+        if (allSelected) return false;
+        if (selectedCount === 0) {
+          if (!fitsWholeFranchise(fr)) return false;
+        } else {
+          const hasFittingRemainingSeason = nonEmptySeasons.some(
+            (s) =>
+              !selectedSeasonIds.has(s.id) &&
+              (fittingSnSet ? fittingSnSet.has(s.id) : s.total_size_bytes <= lastDiscRemainingBytes)
+          );
+          if (!hasFittingRemainingSeason) return false;
         }
       }
       return true;
@@ -151,7 +166,7 @@ export function LibrarySidebar({
       return cmp * mult;
     });
     return list;
-  }, [library, search, artFilter, bucketFilter, selectedSeasonIds, lastDiscRemainingBytes, fittingFrSet, fittingSnSet, sortBy, sortDir]);
+  }, [library, search, artFilter, bucketFilter, selectedSeasonIds, lastDiscRemainingBytes, fitsWholeFranchise, fittingSnSet, sortBy, sortDir]);
 
   const onSortedOrderRef = useRef(onSortedOrderChange);
   onSortedOrderRef.current = onSortedOrderChange;
@@ -304,11 +319,7 @@ export function LibrarySidebar({
             const allSelected = nonEmptySeasons.length > 0 && selectedCount === nonEmptySeasons.length;
             const someSelected = selectedCount > 0 && !allSelected;
             const isExpanded = !!expanded[fr.id];
-            const fitsRemaining =
-              selectedCount === 0 &&
-              (fittingFrSet
-                ? fittingFrSet.has(fr.id)
-                : fr.total_size_bytes > 0 && fr.total_size_bytes <= lastDiscRemainingBytes);
+            const fitsRemaining = selectedCount === 0 && fitsWholeFranchise(fr);
             const hasFullArt = fr.has_poster && fr.has_logo;
             const isFetching = fetchingFranchiseIds?.has(fr.id) ?? false;
             const posterPath = fr.seasons.find((s) => s.artwork.background_jpg)?.artwork.background_jpg;

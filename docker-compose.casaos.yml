@@ -31,14 +31,22 @@ services:
       - TMDB_API_KEY=
     volumes:
       # Primary anime directory on your Ubuntu / CasaOS server -> /media/anime
-      # Mounted :rw strictly for opt-in additive cd/ artwork & export creation.
+      # Using CasaOS-native long syntax (`type: bind`) without `:rw` suffix so CasaOS Import preserves host paths.
+      # Bind mounts default to read-write; add `read_only: true` if you prefer Docker-level read-only enforcement.
       # App enforces resolve_non_destructive_cd_target_any (never modifies/deletes existing files).
-      # Change `:rw` to `:ro` if you prefer Docker-level read-only enforcement.
-      - /sg1/Share1sg/Anime/Anime_1:/media/anime:rw
+      - type: bind
+        source: /sg1/Share1sg/Anime/Anime_1
+        target: /media/anime
       # Optional additional anime mounts (pair with ANIME_EXTRA_ROOTS or the Web UI Settings drawer):
-      # - /sg1/Share1sg/Anime/Anime_2:/media/anime_2:rw
-      - /DATA/AppData/cd-writer-lx/exports:/exports
-      - /DATA/AppData/cd-writer-lx/config:/config
+      # - type: bind
+      #   source: /sg1/Share1sg/Anime/Anime_2
+      #   target: /media/anime_2
+      - type: bind
+        source: /DATA/AppData/cd-writer-lx/exports
+        target: /exports
+      - type: bind
+        source: /DATA/AppData/cd-writer-lx/config
+        target: /config
     healthcheck:
       test:
         - CMD
@@ -92,6 +100,8 @@ x-casaos:
   author: AlexLX4773H
   developer: AlexLX4773H
   category: Media
+  # If your GitHub repo is private, change this to http://<your-casaos-ip>:12131/icon.png after install
+  icon: https://raw.githubusercontent.com/AlexLX4773H/CD-Writer-LX/main/frontend/public/icon.png
   description:
     en_US: Self-hosted optical disc archiver (CD-R, DVD-5, BD-25) that scans your anime collection, fetches posters and transparent clearlogos, plans episode-safe disc layouts, and exports CDBurnerXP (.dxp) and Epson Photo+ (.etdx) projects.
   tagline:

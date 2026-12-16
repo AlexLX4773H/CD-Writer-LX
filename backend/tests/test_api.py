@@ -117,6 +117,14 @@ def test_full_api_flow_scan_plan_cover_export(tmp_path: Path):
     assert r_root.status_code == 200
     assert "CD Writer LX" in r_root.text
 
+    r_icon = client.get("/icon.png")
+    assert r_icon.status_code == 200
+    assert r_icon.content.startswith(b"\x89PNG")
+
+    r_fav = client.get("/favicon.svg")
+    assert r_fav.status_code == 200
+    assert "<svg" in r_fav.text
+
     # 9. Recommend content for selected discs
     r_rec = client.post(
         "/api/plan/recommend-content",

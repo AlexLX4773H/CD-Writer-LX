@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="cdBase" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#f2f5f9" />
+      <stop offset="35%" stop-color="#d6dce6" />
+      <stop offset="68%" stop-color="#82a2dc" />
+      <stop offset="100%" stop-color="#8860bd" />
+    </linearGradient>
+    <linearGradient id="cdSheen" x1="85%" y1="10%" x2="15%" y2="90%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.55" />
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0" />
+      <stop offset="100%" stop-color="#8860bd" stop-opacity="0.35" />
+    </linearGradient>
+    <mask id="cdHole">
+      <rect width="64" height="64" fill="#ffffff" />
+      <circle cx="32" cy="32" r="4.6" fill="#000000" />
+    </mask>
+  </defs>
+  <g mask="url(#cdHole)">
+    <circle cx="32" cy="32" r="29" fill="url(#cdBase)" stroke="#475569" stroke-width="2.2" />
+    <circle cx="32" cy="32" r="28" fill="url(#cdSheen)" />
+    <circle cx="32" cy="32" r="12.2" fill="none" stroke="#94a3b8" stroke-opacity="0.55" stroke-width="0.9" />
+    <circle cx="32" cy="32" r="10.8" fill="#151a26" stroke="#64748b" stroke-width="1.4" />
+    <path d="M 24.4 32 A 7.6 7.6 0 0 1 32 24.4" fill="none" stroke="#e2e8f0" stroke-width="1.6" stroke-linecap="round" />
+    <path d="M 39.6 32 A 7.6 7.6 0 0 1 32 39.6" fill="none" stroke="#e2e8f0" stroke-width="1.6" stroke-linecap="round" />
+    <circle cx="32" cy="32" r="5" fill="none" stroke="#64748b" stroke-width="1.3" />
+  </g>
+</svg>
