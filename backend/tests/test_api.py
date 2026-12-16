@@ -1,7 +1,9 @@
+import asyncio
 import io
 import zipfile
 from pathlib import Path
 
+import httpx
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
@@ -363,9 +365,15 @@ def test_artwork_job_cancel_and_settings_stats(tmp_path: Path):
     # Job cancel endpoint (404 for unknown, 200 cancelled for known running job)
     assert client.post("/api/artwork/jobs/unknown_job/cancel").status_code == 404
 
+    class _SlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(5.0)
+            return httpx.Response(500)
+
+    container.fetcher._injected_client = httpx.AsyncClient(transport=_SlowTransport())
     r_sel = client.post(
         f"/api/artwork/select-job/{fr_beta['id']}",
-        json={"poster_url": "https://127.0.0.1:9/slow.jpg", "provider": "tmdb"},
+        json={"poster_url": "https://example.invalid/slow.jpg", "provider": "tmdb"},
     )
     assert r_sel.status_code == 200
     job_id = r_sel.json()["job_id"]
