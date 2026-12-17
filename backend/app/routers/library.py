@@ -7,11 +7,38 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from PIL import Image
+from pydantic import BaseModel, Field
 
 from app.deps import AppContainer, get_container
 from app.models.library import ArtworkInfo, LibraryIndex
+from app.services.path_shortener import rename_library_episodes
 
 router = APIRouter(prefix="/api", tags=["library"])
+
+
+class RenameEpisodeItem(BaseModel):
+    episode_id: str
+    new_filename: str
+
+
+class RenameEpisodesRequest(BaseModel):
+    items: list[RenameEpisodeItem] = Field(default_factory=list)
+
+
+class RenamedEpisodeResult(BaseModel):
+    old_episode_id: str
+    new_episode_id: str
+    old_filename: str
+    new_filename: str
+    status: Literal["renamed", "skipped", "error"]
+    message: str | None = None
+
+
+class RenameEpisodesResponse(BaseModel):
+    results: list[RenamedEpisodeResult] = Field(default_factory=list)
+    renamed_count: int = 0
+    errors: list[str] = Field(default_factory=list)
+    library: LibraryIndex
 
 
 @router.get("/library", response_model=LibraryIndex)
@@ -22,6 +49,53 @@ def get_library_index(container: AppContainer = Depends(get_container)) -> Libra
 @router.post("/library/scan", response_model=LibraryIndex)
 def rescan_library(container: AppContainer = Depends(get_container)) -> LibraryIndex:
     return container.get_library(force_scan=True)
+
+
+@router.post("/library/rename-episodes", response_model=RenameEpisodesResponse)
+def rename_episodes_endpoint(
+    payload: RenameEpisodesRequest,
+    container: AppContainer = Depends(get_container),
+) -> RenameEpisodesResponse:
+    lib = container.get_library(force_scan=False)
+    pairs = [(item.episode_id, item.new_filename) for item in payload.items]
+    raw_results, errors = rename_library_episodes(
+        items=pairs,
+        library=lib,
+        allowed_roots=container.get_allowed_anime_roots(),
+    )
+    renamed_count = sum(1 for r in raw_results if r["status"] == "renamed")
+    updated_lib = container.get_library(force_scan=True) if renamed_count > 0 else lib
+
+    path_to_id = {
+        str(Path(ep.container_path).resolve()): ep.id
+        for fr in updated_lib.franchises
+        for s in fr.seasons
+        for ep in s.episodes
+    }
+
+    results: list[RenamedEpisodeResult] = []
+    for r in raw_results:
+        new_ep_id = str(r["new_episode_id"] or "")
+        if r["status"] == "renamed" and r["container_dir"] and r["new_filename"]:
+            target_resolved = str((Path(str(r["container_dir"])) / str(r["new_filename"])).resolve())
+            new_ep_id = path_to_id.get(target_resolved, new_ep_id)
+        results.append(
+            RenamedEpisodeResult(
+                old_episode_id=str(r["old_episode_id"] or ""),
+                new_episode_id=new_ep_id,
+                old_filename=str(r["old_filename"] or ""),
+                new_filename=str(r["new_filename"] or ""),
+                status=r["status"],  # type: ignore[arg-type]
+                message=r["message"],
+            )
+        )
+
+    return RenameEpisodesResponse(
+        results=results,
+        renamed_count=renamed_count,
+        errors=errors,
+        library=updated_lib,
+    )
 
 
 def _artwork_response(content: bytes, media_type: str) -> Response:

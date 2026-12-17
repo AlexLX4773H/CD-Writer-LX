@@ -164,6 +164,39 @@ export interface RecommendedCompilation {
   notes: string[];
 }
 
+export interface LongPathRenameCandidate {
+  episode_id: string;
+  season_id: string;
+  franchise_id: string;
+  franchise_title: string;
+  disc_index: number;
+  current_filename: string;
+  current_windows_path: string;
+  current_path_length: number;
+  proposed_filename: string;
+  proposed_windows_path: string;
+  proposed_path_length: number;
+  max_allowed_length: number;
+  can_auto_shorten: boolean;
+  reason?: string | null;
+}
+
+export interface RenamedEpisodeResult {
+  old_episode_id: string;
+  new_episode_id: string;
+  old_filename: string;
+  new_filename: string;
+  status: "renamed" | "skipped" | "error";
+  message?: string | null;
+}
+
+export interface RenameEpisodesResponse {
+  results: RenamedEpisodeResult[];
+  renamed_count: number;
+  errors: string[];
+  library: LibraryIndex;
+}
+
 export interface BurnPlan {
   plan_id: string;
   discs: PlannedDisc[];
@@ -179,6 +212,7 @@ export interface BurnPlan {
   unselected_fitting_suggestions: UnselectedSuggestion[];
   fitting_franchise_ids: string[];
   fitting_season_ids: string[];
+  long_path_issues: LongPathRenameCandidate[];
   warnings: string[];
 }
 

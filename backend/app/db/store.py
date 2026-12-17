@@ -253,6 +253,8 @@ class AppStore:
         patch = update.model_dump(exclude_unset=True)
         for key, value in patch.items():
             if value is None:
+                if key == "default_print_preset_id":
+                    data[key] = None
                 continue
             if key == "media_capacities":
                 merged_caps = dict(data["media_capacities"])

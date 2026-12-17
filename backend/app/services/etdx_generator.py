@@ -242,7 +242,9 @@ def build_default_cover_config(
             pref_sids = [seg.season_id for seg in disc.segments if seg.franchise_id == fid]
             bg_path, logo_path = _resolve_franchise_art(fr, pref_sids)
             bg_dims = _image_dims(bg_path, (1000, 1426))
-            bg_scale = round(max(891.0 / bg_dims[0], 1776.0 / bg_dims[1]), 6)
+            outer_px = preset.outer_mm * (1701.0 / 120.0)
+            half_bleed_px = outer_px * 0.52
+            bg_scale = round(max(half_bleed_px / max(1, bg_dims[0]), outer_px / max(1, bg_dims[1])), 6)
             photos.append(
                 PhotoLayer(
                     slot_id=f"bg_{side_name}",
@@ -348,7 +350,7 @@ def build_default_cover_config(
                 filename="collage_bg.jpg",
                 originalsize=[1701, 1701],
                 center=[0.0, 0.0],
-                scale=1.0,
+                scale=round(preset.outer_mm / 120.0, 6),
                 zindex=1000,
             )
         )
@@ -418,7 +420,8 @@ def build_default_cover_config(
     pref_sids = [seg.season_id for seg in disc.segments if seg.franchise_id == fid]
     bg_path, logo_path = _resolve_franchise_art(fr, pref_sids)
     bg_dims = _image_dims(bg_path, (1000, 1426))
-    bg_scale = round(max(1701.0 / bg_dims[0], 1701.0 / bg_dims[1]), 6)
+    outer_px = preset.outer_mm * (1701.0 / 120.0)
+    bg_scale = round(max(outer_px / max(1, bg_dims[0]), outer_px / max(1, bg_dims[1])), 6)
 
     photos.append(
         PhotoLayer(

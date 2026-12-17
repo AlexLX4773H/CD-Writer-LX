@@ -630,3 +630,136 @@ def test_recommend_pagination_diversity_and_excluded_episodes_api(tmp_path: Path
     )
     assert r_combos.status_code == 200
     assert r_combos.json()[0]["waste_bytes"] == 800_000
+
+
+def test_default_print_preset_persists_across_app_restart(tmp_path: Path):
+    anime_root = tmp_path / "anime"
+    cfg_root = tmp_path / "config"
+    exp_root = tmp_path / "exports"
+    _seed_sample_library(anime_root)
+
+    # First session: switch default print preset to Sticker Label (20 / 118 mm)
+    c1 = AppContainer(anime_root=anime_root, config_root=cfg_root, export_root=exp_root)
+    client1 = TestClient(create_app(container=c1))
+    lib = client1.get("/api/library").json()
+    sid = lib["franchises"][0]["seasons"][0]["id"]
+    plan1 = client1.post("/api/plan/compute", json={"selected_season_ids": [sid], "discs": ["DVD"]}).json()
+
+    cov_before = client1.post("/api/covers/default", json={"disc": plan1["discs"][0]}).json()
+    assert cov_before["print_preset_id"] == "hp_dvd"
+    assert cov_before["inner_diameter_mm"] == 23.0
+
+    r_put = client1.put("/api/settings", json={"default_print_preset_id": "sticker_label"})
+    assert r_put.status_code == 200
+    assert r_put.json()["default_print_preset_id"] == "sticker_label"
+
+    # Simulated restart: brand new AppContainer pointing at same config_root
+    c2 = AppContainer(anime_root=anime_root, config_root=cfg_root, export_root=exp_root)
+    client2 = TestClient(create_app(container=c2))
+    assert client2.get("/api/settings").json()["default_print_preset_id"] == "sticker_label"
+    plan2 = client2.post("/api/plan/compute", json={"selected_season_ids": [sid], "discs": ["DVD"]}).json()
+    cov_after = client2.post("/api/covers/default", json={"disc": plan2["discs"][0]}).json()
+    assert cov_after["print_preset_id"] == "sticker_label"
+    assert cov_after["inner_diameter_mm"] == 20.0
+    assert cov_after["outer_diameter_mm"] == 118.0
+
+    # Clearing back to null restores per-disc-type default
+    r_clr = client2.put("/api/settings", json={"default_print_preset_id": None})
+    assert r_clr.status_code == 200
+    assert r_clr.json()["default_print_preset_id"] is None
+    cov_reset = client2.post("/api/covers/default", json={"disc": plan2["discs"][0]}).json()
+    assert cov_reset["print_preset_id"] == "hp_dvd"
+
+
+def test_long_path_detection_and_confirmation_episode_rename_flow(tmp_path: Path):
+    anime_root = tmp_path / "anime"
+    cfg_root = tmp_path / "config"
+    exp_root = tmp_path / "exports"
+
+    long_folder = (
+        "I Became a Legend After My 10 Year-Long Last Stand "
+        "(Koko wa Ore ni Makasete Saki ni Ike to Itte kara 10-nen ga Tattara Densetsu ni Natteita)"
+    )
+    show_dir = anime_root / long_folder
+    show_dir.mkdir(parents=True)
+
+    short_ep = show_dir / "Kokoore - 01.mkv"
+    long_ep7 = show_dir / (
+        "I.Became.a.Legend.after.My.10.Year-Long.Last.Stand.S01E07.1080p.CR.WEB-DL.JPN.AAC2.0.H.264.MSubs-ToonsHub.mkv"
+    )
+    long_ep10 = show_dir / (
+        "I.Became.a.Legend.after.My.10.Year-Long.Last.Stand.S01E10.1080p.CR.WEB-DL.JPN.AAC2.0.H.264.MSubs-ToonsHub.mkv"
+    )
+    short_ep.write_bytes(b"1" * 100_000)
+    long_ep7.write_bytes(b"7" * 100_000)
+    long_ep10.write_bytes(b"0" * 100_000)
+
+    container = AppContainer(anime_root=anime_root, config_root=cfg_root, export_root=exp_root)
+    client = TestClient(create_app(container=container))
+    client.put("/api/settings", json={"windows_host_root": r"L:\Anime\Anime_1"})
+
+    lib = client.get("/api/library").json()
+    sid = lib["franchises"][0]["seasons"][0]["id"]
+    plan = client.post("/api/plan/compute", json={"selected_season_ids": [sid], "discs": ["DVD"]}).json()
+
+    issues = plan["long_path_issues"]
+    assert len(issues) == 2
+    assert all(item["current_path_length"] > 259 for item in issues)
+    assert all(item["can_auto_shorten"] is True for item in issues)
+    assert all(item["proposed_path_length"] <= 259 for item in issues)
+    proposed_names = {item["current_filename"]: item["proposed_filename"] for item in issues}
+    assert "S01E07" in proposed_names[long_ep7.name]
+    assert "S01E10" in proposed_names[long_ep10.name]
+    assert len(proposed_names[long_ep7.name]) <= 60
+    assert any("LONG_PATH" in w for w in plan["warnings"])
+
+    # Reject unsafe/collision renames
+    bad_res = client.post(
+        "/api/library/rename-episodes",
+        json={"items": [{"episode_id": issues[0]["episode_id"], "new_filename": "../escape.mkv"}]},
+    )
+    assert bad_res.status_code == 200
+    assert bad_res.json()["renamed_count"] == 0
+    assert len(bad_res.json()["errors"]) == 1
+
+    coll_res = client.post(
+        "/api/library/rename-episodes",
+        json={"items": [{"episode_id": issues[0]["episode_id"], "new_filename": short_ep.name}]},
+    )
+    assert coll_res.status_code == 200
+    assert coll_res.json()["renamed_count"] == 0
+    assert "already exists" in coll_res.json()["errors"][0].lower()
+
+    # Confirm valid renames
+    ok_res = client.post(
+        "/api/library/rename-episodes",
+        json={
+            "items": [
+                {"episode_id": item["episode_id"], "new_filename": item["proposed_filename"]}
+                for item in issues
+            ]
+        },
+    )
+    assert ok_res.status_code == 200
+    body = ok_res.json()
+    assert body["renamed_count"] == 2
+    assert body["errors"] == []
+    assert not long_ep7.exists()
+    assert not long_ep10.exists()
+    assert (show_dir / proposed_names[long_ep7.name]).is_file()
+    assert (show_dir / proposed_names[long_ep10.name]).is_file()
+
+    # Episode numbers must still parse accurately on rescan & clear long_path_issues
+    ep_nums = [ep["episode_number"] for ep in body["library"]["franchises"][0]["seasons"][0]["episodes"]]
+    assert ep_nums == [1.0, 7.0, 10.0]
+
+    plan_after = client.post("/api/plan/compute", json={"selected_season_ids": [sid], "discs": ["DVD"]}).json()
+    assert plan_after["long_path_issues"] == []
+    assert not any("LONG_PATH" in w for w in plan_after["warnings"])
+
+    dxp_res = client.post("/api/export/dxp", json={"plan": plan_after, "job_name": "short_paths"})
+    assert dxp_res.status_code == 200
+    dxp_file = exp_root / dxp_res.json()["job_id"] / dxp_res.json()["files"][0]["filename"]
+    dxp_text = dxp_file.read_text(encoding="utf-8-sig")
+    assert proposed_names[long_ep7.name] in dxp_text
+    assert proposed_names[long_ep10.name] in dxp_text

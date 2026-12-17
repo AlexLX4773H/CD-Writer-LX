@@ -107,8 +107,10 @@ def test_etdx_dl001_and_dl007_side_aware_colors(tmp_path: Path):
     )
     cover1 = build_default_cover_config(disc1, lib, settings)
     assert cover1.template_id == "DL_001"
-    # Scale for 2000x3000 poster on 1701x1701 canvas: max(1701/2000, 1701/3000) = 0.8505
-    assert abs(cover1.photos[0].scale - 0.8505) < 0.001
+    # Single-image DL_001 sets portrait poster X Size == outer_diameter_mm (118.0 mm)
+    px_per_mm = 1701.0 / 120.0
+    x_mm = (2000 * cover1.photos[0].scale) / px_per_mm
+    assert abs(x_mm - 118.0) < 0.05
     raw1 = generate_etdx_bytes(cover1)
     with zipfile.ZipFile(io.BytesIO(raw1)) as zf:
         names = zf.namelist()
@@ -168,6 +170,10 @@ def test_etdx_dl001_and_dl007_side_aware_colors(tmp_path: Path):
     )
     cover2 = build_default_cover_config(disc2, lib, settings)
     assert cover2.template_id == "DL_007"
+    # Double-image DL_007 sets portrait poster Y Size == outer_diameter_mm (118.0 mm)
+    for bg_layer in [p for p in cover2.photos if p.role == "background"]:
+        y_mm = (3000 * bg_layer.scale) / px_per_mm
+        assert abs(y_mm - 118.0) < 0.05
     assert len(cover2.messages) == 2
     left_msg, right_msg = cover2.messages[0], cover2.messages[1]
     assert left_msg.center[0] < 0 and right_msg.center[0] > 0

@@ -7,6 +7,7 @@ import { DiscComboBuilder } from "./components/DiscComboBuilder";
 import { DiscPlanView } from "./components/DiscPlanView";
 import { ExportModal } from "./components/ExportModal";
 import { LibrarySidebar } from "./components/LibrarySidebar";
+import { RenameLongFilesModal } from "./components/RenameLongFilesModal";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { TopCapacityBar } from "./components/TopCapacityBar";
 import type {
@@ -73,6 +74,9 @@ export default function App() {
 
   const [exportOpen, setExportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [renameModalOpen, setRenameModalOpen] = useState(false);
+  const [pendingExportMode, setPendingExportMode] = useState<"dxp" | "bundle" | null>(null);
+  const pendingExportCallbackRef = useRef<((updatedPlan?: BurnPlan) => Promise<void>) | null>(null);
 
   useEffect(() => {
     if (theme === "dark") {
@@ -106,61 +110,106 @@ export default function App() {
   }, [loadLibrary]);
 
   // Recompute plan + cover defaults whenever selection, disc stack, exclusions, or breaks change
-  const recomputePlan = useCallback(async () => {
-    if (!library) return;
-    const seasonIds = Array.from(selectedSeasonIds);
-    const excludedIds = Array.from(excludedEpisodeIds);
-    const lockedIds = lockOrder ? sortedFranchiseIdsRef.current : [];
-    const [nextPlan, nextSuggestions] = await Promise.all([
-      api.computePlan({
-        selected_season_ids: seasonIds,
-        discs,
-        lock_franchise_order: lockOrder,
-        franchise_order_override: lockOrder && lockedIds.length > 0 ? lockedIds : null,
-        forced_breaks: Array.from(forcedBreaks),
-        excluded_episode_ids: excludedIds,
-      }),
-      api.suggestCombos(seasonIds, excludedIds),
-    ]);
-    setPlan(nextPlan);
-    setSuggestions(nextSuggestions);
+  const computePlanWith = useCallback(
+    async (
+      libTarget: LibraryIndex | null,
+      excludedTarget: Set<string>
+    ): Promise<BurnPlan | null> => {
+      if (!libTarget) return null;
+      const seasonIds = Array.from(selectedSeasonIds);
+      const excludedIds = Array.from(excludedTarget);
+      const lockedIds = lockOrder ? sortedFranchiseIdsRef.current : [];
+      const [nextPlan, nextSuggestions] = await Promise.all([
+        api.computePlan({
+          selected_season_ids: seasonIds,
+          discs,
+          lock_franchise_order: lockOrder,
+          franchise_order_override: lockOrder && lockedIds.length > 0 ? lockedIds : null,
+          forced_breaks: Array.from(forcedBreaks),
+          excluded_episode_ids: excludedIds,
+        }),
+        api.suggestCombos(seasonIds, excludedIds),
+      ]);
+      setPlan(nextPlan);
+      setSuggestions(nextSuggestions);
 
-    const active = nextPlan.discs.filter((d) => d.segments.length > 0);
-    const entries = await Promise.all(
-      active.map(async (d) => {
-        const sig = `${d.media_type}|${d.segments.map((s) => `${s.season_id}:${s.ep_start}-${s.ep_end}:${s.episodes.length}`).join(",")}`;
-        const existingCover = coversByDiscRef.current[d.disc_index];
-        const prevSig = lastDiscSigRef.current[d.disc_index];
-        const freshCov = await api.getDefaultCover({ disc: d, plan_id: nextPlan.plan_id });
+      const active = nextPlan.discs.filter((d) => d.segments.length > 0);
+      const entries = await Promise.all(
+        active.map(async (d) => {
+          const sig = `${d.media_type}|${d.segments.map((s) => `${s.season_id}:${s.ep_start}-${s.ep_end}:${s.episodes.length}`).join(",")}`;
+          const existingCover = coversByDiscRef.current[d.disc_index];
+          const prevSig = lastDiscSigRef.current[d.disc_index];
+          const freshCov = await api.getDefaultCover({ disc: d, plan_id: nextPlan.plan_id });
 
-        if (existingCover && prevSig === sig) {
-          // Preserve manual positions/scale/BD/U edits when only library artwork refreshed
-          const freshBySlot = new Map(freshCov.photos.map((p) => [p.slot_id, p]));
-          const updatedPhotos = existingCover.photos.map((p) => {
-            const fp = freshBySlot.get(p.slot_id);
-            if (!fp || p.role === "badge") return p;
-            if (!p.image_path && fp.image_path) {
-              return { ...p, image_path: fp.image_path, filename: fp.filename, originalsize: fp.originalsize };
+          if (existingCover && prevSig === sig) {
+            // Preserve manual positions/scale/BD/U edits when only library artwork refreshed
+            const freshBySlot = new Map(freshCov.photos.map((p) => [p.slot_id, p]));
+            const updatedPhotos = existingCover.photos.map((p) => {
+              const fp = freshBySlot.get(p.slot_id);
+              if (!fp || p.role === "badge") return p;
+              if (!p.image_path && fp.image_path) {
+                return { ...p, image_path: fp.image_path, filename: fp.filename, originalsize: fp.originalsize };
+              }
+              return p;
+            });
+            for (const fp of freshCov.photos) {
+              if (fp.role === "logo" && !updatedPhotos.some((p) => p.slot_id === fp.slot_id)) {
+                updatedPhotos.push(fp);
+              }
             }
-            return p;
-          });
-          for (const fp of freshCov.photos) {
-            if (fp.role === "logo" && !updatedPhotos.some((p) => p.slot_id === fp.slot_id)) {
-              updatedPhotos.push(fp);
-            }
+            lastDiscSigRef.current[d.disc_index] = sig;
+            return [d.disc_index, { ...existingCover, photos: updatedPhotos }] as const;
           }
-          lastDiscSigRef.current[d.disc_index] = sig;
-          return [d.disc_index, { ...existingCover, photos: updatedPhotos }] as const;
-        }
 
-        lastDiscSigRef.current[d.disc_index] = sig;
-        return [d.disc_index, freshCov] as const;
-      })
-    );
-    const nextCovers: Record<number, CoverConfig> = {};
-    for (const [idx, cov] of entries) nextCovers[idx] = cov;
-    setCoversByDisc(nextCovers);
-  }, [library, selectedSeasonIds, excludedEpisodeIds, discs, lockOrder, lockedOrderSig, forcedBreaks]);
+          lastDiscSigRef.current[d.disc_index] = sig;
+          return [d.disc_index, freshCov] as const;
+        })
+      );
+      const nextCovers: Record<number, CoverConfig> = {};
+      for (const [idx, cov] of entries) nextCovers[idx] = cov;
+      setCoversByDisc(nextCovers);
+      return nextPlan;
+    },
+    [selectedSeasonIds, discs, lockOrder, lockedOrderSig, forcedBreaks]
+  );
+
+  const recomputePlan = useCallback(async () => {
+    await computePlanWith(library, excludedEpisodeIds);
+  }, [computePlanWith, library, excludedEpisodeIds]);
+
+  const handleConfirmRenameEpisodes = useCallback(
+    async (
+      items: Array<{ episode_id: string; new_filename: string }>
+    ): Promise<{ ok: boolean; errors: string[] }> => {
+      const res = await api.renameEpisodes(items);
+      if (res.renamed_count === 0 && res.errors.length > 0) {
+        return { ok: false, errors: res.errors };
+      }
+
+      const idMap = new Map(res.results.map((r) => [r.old_episode_id, r.new_episode_id]));
+      const nextExcl = new Set<string>();
+      for (const eid of excludedEpisodeIds) {
+        nextExcl.add(idMap.get(eid) ?? eid);
+      }
+      setExcludedEpisodeIds(nextExcl);
+      setLibrary(res.library);
+      const freshPlan = await computePlanWith(res.library, nextExcl);
+
+      if (res.errors.length > 0) {
+        return { ok: false, errors: res.errors };
+      }
+
+      const pending = pendingExportCallbackRef.current;
+      pendingExportCallbackRef.current = null;
+      setPendingExportMode(null);
+      setRenameModalOpen(false);
+      if (pending) {
+        await pending(freshPlan ?? undefined);
+      }
+      return { ok: true, errors: [] };
+    },
+    [computePlanWith, excludedEpisodeIds]
+  );
 
   useEffect(() => {
     void recomputePlan();
@@ -475,6 +524,19 @@ export default function App() {
     await recomputePlan();
   };
 
+  const handleSelectDefaultPrintPreset = useCallback(async (presetId: string): Promise<boolean> => {
+    setSettings((prev) =>
+      prev ? { ...prev, default_print_preset_id: presetId } : prev
+    );
+    try {
+      const updated = await api.updateSettings({ default_print_preset_id: presetId });
+      setSettings(updated);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const handleArtworkCacheCleared = async () => {
     setArtJobs([]);
     lastDiscSigRef.current = {};
@@ -755,6 +817,11 @@ export default function App() {
                   setSelectedCoverDiscIdx(discIdx);
                   setActiveTab("cover");
                 }}
+                onOpenRenameLongFiles={() => {
+                  pendingExportCallbackRef.current = null;
+                  setPendingExportMode(null);
+                  setRenameModalOpen(true);
+                }}
               />
             </div>
           ) : (
@@ -770,6 +837,7 @@ export default function App() {
               onUpdateCover={(idx, cov) =>
                 setCoversByDisc((prev) => ({ ...prev, [idx]: cov }))
               }
+              onSelectDefaultPrintPreset={handleSelectDefaultPrintPreset}
               onResetCover={async (discIdx) => {
                 if (!plan) return;
                 const disc = plan.discs.find((d) => d.disc_index === discIdx);
@@ -801,7 +869,36 @@ export default function App() {
         plan={plan}
         coversByDisc={coversByDisc}
         defaultSaveToCd={settings?.save_exports_to_cd_folder ?? false}
+        onOpenRenameLongFiles={() => {
+          pendingExportCallbackRef.current = null;
+          setPendingExportMode(null);
+          setRenameModalOpen(true);
+        }}
+        onRequestRenameForExport={(mode, proceedExport) => {
+          pendingExportCallbackRef.current = proceedExport;
+          setPendingExportMode(mode);
+          setRenameModalOpen(true);
+        }}
         onClose={() => setExportOpen(false)}
+      />
+
+      <RenameLongFilesModal
+        open={renameModalOpen}
+        candidates={plan?.long_path_issues ?? []}
+        exportModePending={pendingExportMode}
+        onConfirmRename={handleConfirmRenameEpisodes}
+        onSkipAndExport={() => {
+          const pending = pendingExportCallbackRef.current;
+          pendingExportCallbackRef.current = null;
+          setPendingExportMode(null);
+          setRenameModalOpen(false);
+          if (pending) void pending();
+        }}
+        onClose={() => {
+          pendingExportCallbackRef.current = null;
+          setPendingExportMode(null);
+          setRenameModalOpen(false);
+        }}
       />
 
       <SettingsDrawer

@@ -36,6 +36,7 @@ interface CoverEditorCanvasProps {
   printPresets: PrintMediaPreset[];
   onSelectDiscIdx: (discIndex: number) => void;
   onUpdateCover: (discIndex: number, cover: CoverConfig) => void;
+  onSelectDefaultPrintPreset?: (presetId: string) => Promise<boolean> | void;
   onResetCover: (discIndex: number) => Promise<void>;
   onOpenArtPicker: (franchise: AnimeFranchise, seasonId?: string) => void;
   onArtUploaded: () => void;
@@ -45,6 +46,23 @@ const CANVAS_PX = 760;
 const EPSON_SIZE = 1701;
 const PX_PER_MM = EPSON_SIZE / 120;
 const SCALE_FACTOR = CANVAS_PX / EPSON_SIZE;
+
+function computeDefaultBackgroundScale(
+  dims: number[],
+  templateId: CoverConfig["template_id"],
+  outerMm: number
+): number {
+  const w = Math.max(1, dims[0] || 1000);
+  const h = Math.max(1, dims[1] || 1426);
+  const outerPx = Math.max(1, outerMm || 118) * PX_PER_MM;
+  if (templateId === "DL_007") {
+    return Number(Math.max((outerPx * 0.52) / w, outerPx / h).toFixed(6));
+  }
+  if (templateId === "DL_COLLAGE") {
+    return Number((Math.max(1, outerMm || 118) / 120).toFixed(6));
+  }
+  return Number(Math.max(outerPx / w, outerPx / h).toFixed(6));
+}
 
 const DISC_TAB_ACCENT: Record<MediaType, string> = {
   CD: "disc-sheen-cd",
@@ -101,6 +119,7 @@ export function CoverEditorCanvas({
   printPresets,
   onSelectDiscIdx,
   onUpdateCover,
+  onSelectDefaultPrintPreset,
   onResetCover,
   onOpenArtPicker,
   onArtUploaded,
@@ -115,6 +134,8 @@ export function CoverEditorCanvas({
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [presetSavedNotice, setPresetSavedNotice] = useState(false);
+  const presetNoticeTimerRef = useRef<number | null>(null);
   const [downloadingPng, setDownloadingPng] = useState(false);
   const [savingCdPng, setSavingCdPng] = useState(false);
   const [cdPngNotice, setCdPngNotice] = useState<{
@@ -151,6 +172,14 @@ export function CoverEditorCanvas({
       onSelectDiscIdx(activeDiscs[0].disc_index);
     }
   }, [activeDiscs, selectedDiscIdx, onSelectDiscIdx]);
+
+  useEffect(() => {
+    return () => {
+      if (presetNoticeTimerRef.current !== null) {
+        window.clearTimeout(presetNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const cover = currentDisc ? coversByDisc[currentDisc.disc_index] ?? null : null;
 
@@ -489,7 +518,12 @@ export function CoverEditorCanvas({
       disc: currentDisc,
       template_override: tpl,
     });
-    onUpdateCover(currentDisc.disc_index, nextCover);
+    onUpdateCover(currentDisc.disc_index, {
+      ...nextCover,
+      print_preset_id: cover.print_preset_id,
+      inner_diameter_mm: cover.inner_diameter_mm,
+      outer_diameter_mm: cover.outer_diameter_mm,
+    });
     setSelectedLayerId(null);
   };
 
@@ -596,9 +630,11 @@ export function CoverEditorCanvas({
           }
           let nextScale = p.scale;
           if (role === "background") {
-            const targetW = cover.template_id === "DL_007" ? 891 : EPSON_SIZE;
-            const targetH = cover.template_id === "DL_007" ? 1776 : EPSON_SIZE;
-            nextScale = Number(Math.max(targetW / dims[0], targetH / dims[1]).toFixed(6));
+            nextScale = computeDefaultBackgroundScale(
+              dims,
+              cover.template_id,
+              cover.outer_diameter_mm || 118
+            );
           } else {
             const maxW = cover.template_id === "DL_007" ? 620 : cover.template_id === "DL_COLLAGE" ? 520 : 820;
             nextScale = Number(Math.min(1.0, maxW / dims[0]).toFixed(6));
@@ -630,13 +666,36 @@ export function CoverEditorCanvas({
     ) ??
     null;
 
-  const handleSelectPrintPreset = (preset: PrintMediaPreset) => {
+  const handleSelectPrintPreset = async (preset: PrintMediaPreset) => {
+    const prevOuter = cover.outer_diameter_mm || 118;
+    const updatedPhotos = cover.photos.map((p) => {
+      if (p.role !== "background" || p.scale_y != null) return p;
+      const prevDefault = computeDefaultBackgroundScale(p.originalsize, cover.template_id, prevOuter);
+      if (Math.abs(p.scale - prevDefault) < 0.025) {
+        return {
+          ...p,
+          scale: computeDefaultBackgroundScale(p.originalsize, cover.template_id, preset.outer_mm),
+        };
+      }
+      return p;
+    });
     onUpdateCover(currentDisc.disc_index, {
       ...cover,
       print_preset_id: preset.id,
       inner_diameter_mm: preset.inner_mm,
       outer_diameter_mm: preset.outer_mm,
+      photos: updatedPhotos,
     });
+    if (onSelectDefaultPrintPreset) {
+      const ok = await onSelectDefaultPrintPreset(preset.id);
+      if (ok !== false) {
+        setPresetSavedNotice(true);
+        if (presetNoticeTimerRef.current !== null) {
+          window.clearTimeout(presetNoticeTimerRef.current);
+        }
+        presetNoticeTimerRef.current = window.setTimeout(() => setPresetSavedNotice(false), 2000);
+      }
+    }
   };
 
   const handleDownloadPrintPng = async () => {
@@ -1000,12 +1059,17 @@ export function CoverEditorCanvas({
               <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
                 Inner {cover.inner_diameter_mm} mm · Outer {cover.outer_diameter_mm} mm
               </span>
+              {presetSavedNotice && (
+                <span className="text-[10px] font-semibold" style={{ color: "var(--ok-ink)" }}>
+                  Default saved
+                </span>
+              )}
             </div>
             <select
               value={activePreset?.id ?? ""}
               onChange={(e) => {
                 const found = printPresets.find((p) => p.id === e.target.value);
-                if (found) handleSelectPrintPreset(found);
+                if (found) void handleSelectPrintPreset(found);
               }}
               aria-label="Printing to media preset"
               className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-xs font-semibold text-[var(--ink-primary)]"

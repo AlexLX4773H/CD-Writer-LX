@@ -9,6 +9,11 @@ interface ExportModalProps {
   plan: BurnPlan | null;
   coversByDisc: Record<number, CoverConfig>;
   defaultSaveToCd?: boolean;
+  onOpenRenameLongFiles?: () => void;
+  onRequestRenameForExport?: (
+    mode: "dxp" | "bundle",
+    proceedExport: (updatedPlan?: BurnPlan) => Promise<void>
+  ) => void;
   onClose: () => void;
 }
 
@@ -17,6 +22,8 @@ export function ExportModal({
   plan,
   coversByDisc,
   defaultSaveToCd = false,
+  onOpenRenameLongFiles,
+  onRequestRenameForExport,
   onClose,
 }: ExportModalProps) {
   const [jobName, setJobName] = useState("");
@@ -35,22 +42,37 @@ export function ExportModal({
 
   const coversList = Object.values(coversByDisc);
 
-  const runExport = async (mode: "dxp" | "etdx" | "bundle") => {
+  const runExportWithPlan = async (mode: "dxp" | "etdx" | "bundle", activePlan: BurnPlan) => {
     setRunning(true);
     setError(null);
     try {
       const res =
         mode === "dxp"
-          ? await api.exportDxp(plan, jobName, saveToCd, coversList)
+          ? await api.exportDxp(activePlan, jobName, saveToCd, coversList)
           : mode === "etdx"
-          ? await api.exportEtdx(plan, coversList, jobName, saveToCd)
-          : await api.exportBundle(plan, coversList, jobName, saveToCd);
+          ? await api.exportEtdx(activePlan, coversList, jobName, saveToCd)
+          : await api.exportBundle(activePlan, coversList, jobName, saveToCd);
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Export failed");
     } finally {
       setRunning(false);
     }
+  };
+
+  const runExport = async (mode: "dxp" | "etdx" | "bundle") => {
+    if (
+      (mode === "dxp" || mode === "bundle") &&
+      plan.long_path_issues &&
+      plan.long_path_issues.length > 0 &&
+      onRequestRenameForExport
+    ) {
+      onRequestRenameForExport(mode, (updatedPlan) =>
+        runExportWithPlan(mode, updatedPlan ?? plan)
+      );
+      return;
+    }
+    await runExportWithPlan(mode, plan);
   };
 
   return (
@@ -100,6 +122,35 @@ export function ExportModal({
               </span>
             </span>
           </label>
+
+          {plan.long_path_issues && plan.long_path_issues.length > 0 && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs"
+              style={{
+                backgroundColor: "var(--warn-bg)",
+                borderColor: "var(--warn-border)",
+                color: "var(--warn-ink)",
+              }}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  {plan.long_path_issues.length}{" "}
+                  {plan.long_path_issues.length === 1 ? "episode path exceeds" : "episode paths exceed"}{" "}
+                  CDBurnerXP&apos;s 259-char limit. You will be prompted to confirm shortening before `.dxp` export.
+                </span>
+              </div>
+              {onOpenRenameLongFiles && (
+                <button
+                  type="button"
+                  onClick={onOpenRenameLongFiles}
+                  className="rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+                >
+                  Review &amp; Rename...
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-2">
             <button

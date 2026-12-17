@@ -44,6 +44,7 @@ interface DiscPlanViewProps {
   onRemoveDisc: (discIndex: number) => void;
   onSelectSuggestion: (targetType: "franchise" | "season", targetId: string) => void;
   onOpenCoverForDisc: (discIndex: number) => void;
+  onOpenRenameLongFiles: () => void;
 }
 
 const DISC_HEADER_ACCENT: Record<MediaType, string> = {
@@ -84,6 +85,7 @@ export function DiscPlanView({
   onRemoveDisc,
   onSelectSuggestion,
   onOpenCoverForDisc,
+  onOpenRenameLongFiles,
 }: DiscPlanViewProps) {
   const [expandedSegments, setExpandedSegments] = useState<Record<string, boolean>>({});
 
@@ -263,6 +265,17 @@ export function DiscPlanView({
               <span>{w}</span>
             </div>
           ))}
+          {plan.long_path_issues && plan.long_path_issues.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onOpenRenameLongFiles}
+                className="inline-flex items-center gap-1.5 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                Review &amp; Rename Long Files ({plan.long_path_issues.length})...
+              </button>
+            </div>
+          )}
           {plan.overflow_bytes > 0 && (
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <span className="text-[11px] font-medium" style={{ color: "var(--warn-ink)" }}>

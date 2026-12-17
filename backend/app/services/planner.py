@@ -17,6 +17,7 @@ from app.models.planner import (
     RecommendedCompilation,
     UnselectedSuggestion,
 )
+from app.services.path_shortener import find_long_path_issues_for_discs
 
 MAX_RECOMMENDED_ANIME_PER_DISC = 4
 MAX_RECOMMENDATIONS_PER_ANIME = 2
@@ -602,6 +603,14 @@ def compute_burn_plan(
                 f"Disc {d.disc_index} has {len(d.distinct_franchises)} anime titles; DL_007 supports 2 featured titles or switch to multi-collage cover."
             )
 
+    long_path_issues = find_long_path_issues_for_discs(
+        planned_discs, library, settings.windows_host_root
+    )
+    if long_path_issues:
+        warnings.append(
+            f"LONG_PATH: {len(long_path_issues)} episode file(s) exceed CDBurnerXP's 259-character Windows path limit and may fail to load from .dxp."
+        )
+
     return BurnPlan(
         plan_id=f"plan_{uuid.uuid4().hex[:10]}",
         discs=planned_discs,
@@ -617,6 +626,7 @@ def compute_burn_plan(
         unselected_fitting_suggestions=suggestions,
         fitting_franchise_ids=fitting_franchise_ids,
         fitting_season_ids=fitting_season_ids,
+        long_path_issues=long_path_issues,
         warnings=warnings,
     )
 

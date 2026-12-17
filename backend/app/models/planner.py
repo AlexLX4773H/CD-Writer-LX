@@ -74,6 +74,23 @@ class RecommendedCompilation(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
+class LongPathRenameCandidate(BaseModel):
+    episode_id: str
+    season_id: str
+    franchise_id: str
+    franchise_title: str
+    disc_index: int
+    current_filename: str
+    current_windows_path: str
+    current_path_length: int
+    proposed_filename: str
+    proposed_windows_path: str
+    proposed_path_length: int
+    max_allowed_length: int = 259
+    can_auto_shorten: bool = True
+    reason: str | None = None
+
+
 class BurnPlan(BaseModel):
     plan_id: str
     discs: list[PlannedDisc] = Field(default_factory=list)
@@ -89,4 +106,5 @@ class BurnPlan(BaseModel):
     unselected_fitting_suggestions: list[UnselectedSuggestion] = Field(default_factory=list)
     fitting_franchise_ids: list[str] = Field(default_factory=list)
     fitting_season_ids: list[str] = Field(default_factory=list)
+    long_path_issues: list[LongPathRenameCandidate] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

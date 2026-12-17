@@ -217,3 +217,22 @@ def test_default_baked_keys_never_exposed_in_public_settings_or_db(tmp_path: Pat
     assert "baked-tmdb-1111" not in err
     assert "baked-fanart-9876" not in err
     assert "api_key=[REDACTED]" in err
+
+
+def test_default_print_preset_persists_and_clears_across_reopen(tmp_path: Path):
+    db_path = tmp_path / "app.db"
+    store1 = AppStore(db_path)
+    assert store1.get_settings().default_print_preset_id is None
+
+    store1.update_settings(SettingsUpdateRequest(default_print_preset_id="sticker_label"))
+    assert store1.get_settings().default_print_preset_id == "sticker_label"
+
+    # Re-opening store simulates restarting the app
+    store2 = AppStore(db_path)
+    assert store2.get_settings().default_print_preset_id == "sticker_label"
+    assert store2.get_public_settings().default_print_preset_id == "sticker_label"
+
+    # Explicitly setting None clears back to Auto by Disc Type
+    store2.update_settings(SettingsUpdateRequest(default_print_preset_id=None))
+    store3 = AppStore(db_path)
+    assert store3.get_settings().default_print_preset_id is None

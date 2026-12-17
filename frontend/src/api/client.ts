@@ -12,6 +12,7 @@ import type {
   MediaType,
   PlannedDisc,
   RecommendedCompilation,
+  RenameEpisodesResponse,
   SettingsPublicResponse,
   SettingsStatsResponse,
   SettingsUpdatePayload,
@@ -61,6 +62,11 @@ export function artImageUrl(
 export const api = {
   getLibrary: () => apiJson<LibraryIndex>("/api/library"),
   scanLibrary: () => apiJson<LibraryIndex>("/api/library/scan", { method: "POST" }),
+  renameEpisodes: (items: Array<{ episode_id: string; new_filename: string }>) =>
+    apiJson<RenameEpisodesResponse>("/api/library/rename-episodes", {
+      method: "POST",
+      body: JSON.stringify({ items }),
+    }),
 
   uploadCustomArt: async (
     franchiseId: string,
@@ -271,5 +277,6 @@ export const api = {
     apiJson<SettingsPublicResponse>("/api/settings", {
       method: "PUT",
       body: JSON.stringify(payload),
+      keepalive: true,
     }),
 };
