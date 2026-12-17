@@ -3,6 +3,14 @@ import type { CoverConfig, PrintMediaPreset } from "../types";
 export const EPSON_SIZE = 1701;
 export const PX_PER_MM = EPSON_SIZE / 120;
 
+export function centerPxToPosMm(centerPx: number): number {
+  return Number(((centerPx + EPSON_SIZE / 2) / PX_PER_MM).toFixed(1));
+}
+
+export function posMmToCenterPx(posMm: number): number {
+  return Number((posMm * PX_PER_MM - EPSON_SIZE / 2).toFixed(2));
+}
+
 export function computeDefaultBackgroundScale(
   dims: number[],
   templateId: CoverConfig["template_id"],

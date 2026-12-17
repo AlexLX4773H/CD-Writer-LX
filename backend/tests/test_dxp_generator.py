@@ -213,24 +213,63 @@ def _named_disc(names: list[str]) -> PlannedDisc:
 
 
 def test_dxp_filename_fits_cdburnerxp_path_for_love_unseen_cd_folder():
+    from app.models.planner import BurnPlan
+    from app.services.disc_naming import strip_bracketed_text, title_to_initials
+    from app.services.dxp_generator import build_dxp_volume_label, generate_plan_dxp_files
+
     love = "Love Unseen Beneath the Clear Night Sky (Toumei na Yoru ni Kakeru Kimi to, Me ni Mienai Koi wo Shita)"
     pharmacy = "Parallel World Pharmacy (Isekai Yakkyoku)"
     cd_dir = rf"L:\Anime\Anime_1\{love}\cd"
-    # The opened file was this directory plus the uncapped 163-character name: 285 characters.
     assert len(cd_dir) + 1 == 122
 
+    assert strip_bracketed_text(love) == "Love Unseen Beneath the Clear Night Sky"
+    assert title_to_initials(love) == "LUBTCNS"
+    assert title_to_initials(pharmacy) == "PWP"
+
     disc = _named_disc([love, pharmacy])
-    uncapped = build_dxp_filename(disc, total_discs=1)
-    assert len(cd_dir) + 1 + len(uncapped) == 285
+    shortened = build_dxp_filename(disc, total_discs=1)
+    assert shortened == "LUBTCNS + PWP [Disc 1 of 1].dxp"
+    assert len(cd_dir) + 1 + len(shortened) <= CDBURNERXP_MAX_PATH
 
     budget = dxp_filename_budget(cd_dir)
     assert budget == CDBURNERXP_MAX_PATH - len(cd_dir) - 1
     assert cd_dxp_filename_limit(cd_dir, disc_index=1, total_discs=1) == budget
 
     capped = build_dxp_filename(disc, total_discs=1, max_filename_len=budget)
-    assert capped.endswith(" [Disc 1 of 1].dxp")
+    assert capped == "LUBTCNS + PWP [Disc 1 of 1].dxp"
     assert len(cd_dir) + 1 + len(capped) <= CDBURNERXP_MAX_PATH
-    assert len(capped) <= budget
+
+    # Four long anime all fit cleanly on 1 disc via bracket-excluded initials
+    alderamin = "Alderamin on the Sky (Nejimaki Seirei Senki Tenkyou no Alderamin)"
+    legend = "I Became a Legend After My 10 Year-Long Last Stand (Koko wa Ore ni Makasete)"
+    four_disc = _named_disc([love, pharmacy, alderamin, legend])
+    four_name = build_dxp_filename(four_disc, total_discs=1)
+    assert four_name == "LUBTCNS + PWP + AOTS + IBALAM1YLLS [Disc 1 of 1].dxp"
+
+    # Tight budget falls back gracefully from all anime down to 1 anime
+    tight_budget = len("LUBTCNS [Disc 1 of 1].dxp")
+    one_fit = build_dxp_filename(four_disc, total_discs=1, max_filename_len=tight_budget)
+    assert one_fit == "LUBTCNS [Disc 1 of 1].dxp"
+    assert len(one_fit) <= tight_budget
+
+    # Short titles keep full readable names
+    short_disc = _named_disc(["Show A", "Show B"])
+    assert build_dxp_filename(short_disc, total_discs=1) == "Show A + Show B [Disc 1 of 1].dxp"
+
+    # generate_plan_dxp_files sets shortened compilation/volume label (<= 32 chars)
+    assert build_dxp_volume_label(disc, total_discs=1) == "LUBTCNS + PWP"
+    assert len(build_dxp_volume_label(four_disc, total_discs=2)) <= 32
+    plan = BurnPlan(
+        plan_id="p_names",
+        discs=[disc],
+        total_used_bytes=1,
+        total_usable_bytes=4_620_000_000,
+    )
+    generated = generate_plan_dxp_files(plan, "/media/anime", r"L:\Anime")
+    assert generated[0][0] == "LUBTCNS + PWP [Disc 1 of 1].dxp"
+    root = ET.fromstring(generated[0][1].decode("utf-8-sig"))
+    comp = root.find("compilation")
+    assert comp is not None and comp.attrib["name"] == "LUBTCNS + PWP"
 
 
 def test_cd_dxp_filename_limit_rejects_folder_too_deep_for_short_name():

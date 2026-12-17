@@ -549,3 +549,28 @@ def test_etdx_normalizes_mismatched_originalsize_and_non_jpeg_poster(tmp_path: P
             assert img.format == "JPEG"
             assert img.mode == "RGB"
             assert img.size == (1200, 1800)
+
+
+def test_build_etdx_filename_shortens_long_titles_with_initials(tmp_path: Path):
+    from app.services.etdx_generator import build_etdx_filename
+
+    bg1, logo1 = _make_art(tmp_path / "e_art1", "a", (20, 30, 50), (220, 40, 40))
+    bg2, logo2 = _make_art(tmp_path / "e_art2", "b", (30, 20, 50), (40, 220, 90))
+    bg3, logo3 = _make_art(tmp_path / "e_art3", "c", (50, 20, 30), (90, 40, 220))
+    f1 = _make_fr("f1", "Love Unseen Beneath the Clear Night Sky (Toumei na Yoru)", bg1, logo1)
+    f2 = _make_fr("f2", "Parallel World Pharmacy (Isekai Yakkyoku)", bg2, logo2)
+    f3 = _make_fr("f3", "Alderamin on the Sky (Nejimaki)", bg3, logo3)
+    lib = LibraryIndex(scanned_at="2026-01-01T00:00:00Z", container_root="/media/anime", franchises=[f1, f2, f3])
+
+    disc = PlannedDisc(
+        disc_index=1,
+        media_type="DVD",
+        usable_capacity_bytes=4_620_000_000,
+        used_bytes=1_000_000_000,
+        remaining_bytes=3_620_000_000,
+        fill_percent=21.6,
+        segments=[],
+        distinct_franchises=["f1", "f2", "f3"],
+        suggested_label_text={"f1": None, "f2": None, "f3": None},
+    )
+    assert build_etdx_filename(disc, total_discs=1, library=lib) == "LUBTCNS + PWP + AOTS [Disc 1 of 1].etdx"

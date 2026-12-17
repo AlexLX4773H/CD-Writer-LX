@@ -29,8 +29,10 @@ import {
   EPSON_SIZE,
   PX_PER_MM,
   applyPrintPresetToCover,
+  centerPxToPosMm,
   computeDefaultBackgroundScale,
   computeDefaultLogoScale,
+  posMmToCenterPx,
 } from "../utils/coverSizing";
 
 interface CoverEditorCanvasProps {
@@ -83,12 +85,26 @@ function DecimalInput({ value, min, max, step, ariaLabel, onCommit }: DecimalInp
         setFocused(true);
         setDraft(String(value));
       }}
-      onBlur={() => setFocused(false)}
+      onBlur={() => {
+        setFocused(false);
+        const parsed = parseFloat(draft);
+        if (Number.isFinite(parsed)) {
+          const clamped = Math.min(max, Math.max(min, parsed));
+          if (clamped !== value) {
+            onCommit(Number(clamped.toFixed(3)));
+          }
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        }
+      }}
       onChange={(e) => {
         const raw = e.target.value;
         setDraft(raw);
         const parsed = parseFloat(raw);
-        if (Number.isFinite(parsed) && parsed > 0) {
+        if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
           onCommit(parsed);
         }
       }}
@@ -843,21 +859,13 @@ export function CoverEditorCanvas({
     }
   };
 
-  const handleCenterLayer = (layerId: string, axis: "h" | "v" | "both") => {
+  const updateLayerCenter = (layerId: string, nextCenter: [number, number]) => {
     const isPhoto = cover.photos.some((p) => p.slot_id === layerId);
     if (isPhoto) {
       onUpdateCover(currentDisc.disc_index, {
         ...cover,
         photos: cover.photos.map((p) =>
-          p.slot_id === layerId
-            ? {
-                ...p,
-                center: [
-                  axis === "v" ? p.center[0] : 0,
-                  axis === "h" ? p.center[1] : 0,
-                ],
-              }
-            : p
+          p.slot_id === layerId ? { ...p, center: nextCenter } : p
         ),
       });
       return;
@@ -865,17 +873,20 @@ export function CoverEditorCanvas({
     onUpdateCover(currentDisc.disc_index, {
       ...cover,
       messages: cover.messages.map((m) =>
-        m.layer_id === layerId
-          ? {
-              ...m,
-              center: [
-                axis === "v" ? m.center[0] : 0,
-                axis === "h" ? m.center[1] : 0,
-              ],
-            }
-          : m
+        m.layer_id === layerId ? { ...m, center: nextCenter } : m
       ),
     });
+  };
+
+  const handleCenterLayer = (layerId: string, axis: "h" | "v" | "both") => {
+    const photoTarget = cover.photos.find((p) => p.slot_id === layerId);
+    const msgTarget = photoTarget ? undefined : cover.messages.find((m) => m.layer_id === layerId);
+    const currentCenter = photoTarget?.center ?? msgTarget?.center;
+    if (!currentCenter) return;
+    updateLayerCenter(layerId, [
+      axis === "v" ? currentCenter[0] : 0,
+      axis === "h" ? currentCenter[1] : 0,
+    ]);
   };
 
   return (
@@ -1169,68 +1180,83 @@ export function CoverEditorCanvas({
               })}
             </div>
 
-            {(activePhoto || activeText) && (
+            {(activePhoto || activeText) && (() => {
+              const selLayerId = activePhoto ? activePhoto.slot_id : activeText!.layer_id;
+              const selCenter = activePhoto ? activePhoto.center : activeText!.center;
+              const posXMm = centerPxToPosMm(selCenter[0]);
+              const posYMm = centerPxToPosMm(selCenter[1]);
+
+              return (
               <div className="space-y-2 rounded-md border border-[var(--bd-border)] bg-[var(--bd-tint)] p-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
                   <span className="font-semibold text-[var(--bd-ink)]">
-                    Selected: {activePhoto ? activePhoto.slot_id : activeText!.layer_id}
+                    Selected: {selLayerId}
                   </span>
                   <span className="text-[11px] text-[var(--ink-secondary)]">
                     {activePhoto
-                      ? `Scale ${activePhoto.scale.toFixed(2)}x · X ${(
-                          (activePhoto.center[0] + 850.5) /
-                          14.175
-                        ).toFixed(1)}mm · Y ${(
-                          (activePhoto.center[1] + 850.5) /
-                          14.175
-                        ).toFixed(1)}mm`
-                      : `X ${((activeText!.center[0] + 850.5) / 14.175).toFixed(1)}mm · Y ${(
-                          (activeText!.center[1] + 850.5) /
-                          14.175
-                        ).toFixed(1)}mm`}
+                      ? `Scale ${activePhoto.scale.toFixed(2)}x · X ${posXMm.toFixed(1)}mm · Y ${posYMm.toFixed(1)}mm`
+                      : `X ${posXMm.toFixed(1)}mm · Y ${posYMm.toFixed(1)}mm`}
                   </span>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() =>
-                      handleCenterLayer(
-                        activePhoto ? activePhoto.slot_id : activeText!.layer_id,
-                        "h"
-                      )
-                    }
+                    onClick={() => handleCenterLayer(selLayerId, "h")}
                     className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                    title="Center horizontally (X = 0)"
+                    title="Center horizontally (X = 60.0 mm)"
                   >
                     <AlignCenterVertical className="h-3.5 w-3.5" /> Center H
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      handleCenterLayer(
-                        activePhoto ? activePhoto.slot_id : activeText!.layer_id,
-                        "v"
-                      )
-                    }
+                    onClick={() => handleCenterLayer(selLayerId, "v")}
                     className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
-                    title="Center vertically (Y = 0)"
+                    title="Center vertically (Y = 60.0 mm)"
                   >
                     <AlignCenterHorizontal className="h-3.5 w-3.5" /> Center V
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      handleCenterLayer(
-                        activePhoto ? activePhoto.slot_id : activeText!.layer_id,
-                        "both"
-                      )
-                    }
+                    onClick={() => handleCenterLayer(selLayerId, "both")}
                     className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
-                    title="Center both horizontally and vertically (0, 0)"
+                    title="Center both horizontally and vertically (60.0, 60.0 mm)"
                   >
                     <Move className="h-3 w-3" /> Center Both
                   </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-[11px] tabular-nums">
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] font-medium text-[var(--ink-secondary)]">
+                      X Pos (mm)
+                    </span>
+                    <DecimalInput
+                      min={-150}
+                      max={270}
+                      step={0.5}
+                      value={posXMm}
+                      ariaLabel="X Position (mm)"
+                      onCommit={(nextXMm) =>
+                        updateLayerCenter(selLayerId, [posMmToCenterPx(nextXMm), selCenter[1]])
+                      }
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] font-medium text-[var(--ink-secondary)]">
+                      Y Pos (mm)
+                    </span>
+                    <DecimalInput
+                      min={-150}
+                      max={270}
+                      step={0.5}
+                      value={posYMm}
+                      ariaLabel="Y Position (mm)"
+                      onCommit={(nextYMm) =>
+                        updateLayerCenter(selLayerId, [selCenter[0], posMmToCenterPx(nextYMm)])
+                      }
+                    />
+                  </label>
                 </div>
 
                 {activePhoto && (() => {
@@ -1432,7 +1458,8 @@ export function CoverEditorCanvas({
                   );
                 })()}
               </div>
-            )}
+              );
+            })()}
           </div>
 
           {/* Featured Anime Artwork Slots (+ Saved Variant Swapper) */}

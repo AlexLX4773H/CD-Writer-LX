@@ -1,27 +1,23 @@
 from __future__ import annotations
 
 import posixpath
-import re
 from datetime import datetime
 from pathlib import PurePosixPath
 from xml.sax.saxutils import escape
 
 from app.models.planner import BurnPlan, DiscSegment, PlannedDisc
+from app.services.disc_naming import (
+    DEFAULT_DISC_FILENAME_STEM_LIMIT,
+    DISC_VOLUME_LABEL_LIMIT,
+    build_disc_stem,
+    sanitize_windows_filename,
+)
 
-_ILLEGAL_WIN_CHARS = re.compile(r'[\\/:*?"<>|]+')
 # CDBurnerXP 4.5.8 opens projects with a legacy FileStream. Paths longer than
 # this (MAX_PATH minus the terminating NUL) raise PathTooLongException and the
 # compilation window stays empty.
 CDBURNERXP_MAX_PATH = 259
 _DXP_EXT = ".dxp"
-
-
-def sanitize_windows_filename(name: str, max_len: int = 160) -> str:
-    cleaned = _ILLEGAL_WIN_CHARS.sub(" ", name)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
-    if len(cleaned) > max_len:
-        cleaned = cleaned[:max_len].rstrip(" .")
-    return cleaned or "Disc"
 
 
 def to_windows_path(container_path: str, container_root: str, windows_root: str) -> str:
@@ -60,44 +56,28 @@ def cd_dxp_filename_limit(windows_cd_dir: str, disc_index: int, total_discs: int
     return budget
 
 
-def _dxp_name_parts(disc: PlannedDisc, total_discs: int) -> tuple[str, str]:
-    """Return `(title, suffix)` where `suffix` is the disc marker and label that truncation must keep."""
+def _disc_titles_in_order(disc: PlannedDisc) -> list[str]:
     titles: list[str] = []
     for seg in disc.segments:
-        if seg.franchise_name not in titles:
+        if seg.franchise_name and seg.franchise_name not in titles:
             titles.append(seg.franchise_name)
-
-    marker = f" [Disc {disc.disc_index} of {total_discs}]"
-    if not titles:
-        return f"Disc {disc.disc_index} of {total_discs}", ""
-    if len(titles) == 1:
-        fid = disc.distinct_franchises[0]
-        label = disc.suggested_label_text.get(fid)
-        label_suffix = f" ({label})" if label else ""
-        if total_discs > 1:
-            return titles[0], marker + label_suffix
-        return titles[0], label_suffix
-
-    joined = " + ".join(titles[:2])
-    if len(titles) > 2:
-        joined += f" +{len(titles) - 2} more"
-    return joined, marker
+    return titles
 
 
-def _fit_dxp_filename(title: str, suffix: str, max_filename_len: int) -> str:
-    """Fit `title + suffix + .dxp` into `max_filename_len`, keeping `suffix` when it fits."""
-    stem_budget = max_filename_len - len(_DXP_EXT)
-    if stem_budget < 1:
-        return f"D{_DXP_EXT}"
-    if suffix and len(suffix) < stem_budget:
-        title_budget = stem_budget - len(suffix)
-        trimmed = sanitize_windows_filename(title, max_len=title_budget) if title_budget else ""
-        if not trimmed or (trimmed == "Disc" and title_budget < len("Disc")):
-            trimmed = ""
-        if len(trimmed) + len(suffix) > stem_budget:
-            trimmed = trimmed[: stem_budget - len(suffix)].rstrip(" .")
-        return f"{trimmed}{suffix}{_DXP_EXT}"
-    return sanitize_windows_filename(title + suffix, max_len=stem_budget) + _DXP_EXT
+def build_dxp_volume_label(disc: PlannedDisc, total_discs: int) -> str:
+    """Build a <=32-char CDBurnerXP compilation/volume label keeping all disc anime where possible."""
+    titles = _disc_titles_in_order(disc)
+    single_label = ""
+    if len(titles) == 1 and disc.distinct_franchises:
+        single_label = disc.suggested_label_text.get(disc.distinct_franchises[0]) or ""
+    return build_disc_stem(
+        titles=titles,
+        disc_index=disc.disc_index,
+        total_discs=total_discs,
+        single_label_suffix=single_label,
+        max_stem_len=DISC_VOLUME_LABEL_LIMIT,
+        compact_marker=True,
+    )
 
 
 def build_dxp_filename(
@@ -107,13 +87,31 @@ def build_dxp_filename(
     max_filename_len: int | None = None,
 ) -> str:
     if disc_label_override:
-        stem_budget = 160 if max_filename_len is None else max(1, max_filename_len - len(_DXP_EXT))
+        stem_budget = (
+            DEFAULT_DISC_FILENAME_STEM_LIMIT
+            if max_filename_len is None
+            else max(1, max_filename_len - len(_DXP_EXT))
+        )
         return sanitize_windows_filename(disc_label_override, max_len=stem_budget) + _DXP_EXT
 
-    title, suffix = _dxp_name_parts(disc, total_discs)
-    if max_filename_len is None:
-        return sanitize_windows_filename(title + suffix) + _DXP_EXT
-    return _fit_dxp_filename(title, suffix, max_filename_len)
+    stem_budget = DEFAULT_DISC_FILENAME_STEM_LIMIT
+    if max_filename_len is not None:
+        stem_budget = min(stem_budget, max(1, max_filename_len - len(_DXP_EXT)))
+
+    titles = _disc_titles_in_order(disc)
+    single_label = ""
+    if len(titles) == 1 and disc.distinct_franchises:
+        single_label = disc.suggested_label_text.get(disc.distinct_franchises[0]) or ""
+
+    stem = build_disc_stem(
+        titles=titles,
+        disc_index=disc.disc_index,
+        total_discs=total_discs,
+        single_label_suffix=single_label,
+        max_stem_len=stem_budget,
+        compact_marker=False,
+    )
+    return f"{stem}{_DXP_EXT}"
 
 
 def _emit_flat_segment(
@@ -287,6 +285,7 @@ def generate_plan_dxp_files(
             container_root=container_root,
             windows_root=windows_root,
             flatten_release_subfolders=flatten_release_subfolders,
+            volume_label=build_dxp_volume_label(disc, total_discs),
         )
         results.append((fname, payload))
     return results

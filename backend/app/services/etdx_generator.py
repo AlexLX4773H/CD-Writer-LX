@@ -15,7 +15,7 @@ from app.models.cover import ColorPair, CoverConfig, PhotoLayer, PrintMediaPrese
 from app.models.library import AnimeFranchise, LibraryIndex
 from app.models.planner import PlannedDisc
 from app.services.color_extractor import extract_colors_from_image
-from app.services.dxp_generator import sanitize_windows_filename
+from app.services.disc_naming import build_disc_stem, sanitize_windows_filename
 
 _ID_ALPHABET = string.ascii_letters + string.digits
 BD_BADGE_TOKEN = "__BD_BADGE__"
@@ -1019,14 +1019,17 @@ def render_disc_print_png(cover: CoverConfig) -> bytes:
 
 
 def build_etdx_filename(disc: PlannedDisc, total_discs: int, library: LibraryIndex) -> str:
-    fmap = {f.id: f.primary_title for f in library.franchises}
+    fmap = {f.id: (f.primary_title or f.display_name) for f in library.franchises}
     titles = [fmap.get(fid, fid) for fid in disc.distinct_franchises]
     if not titles:
-        base = f"Disc {disc.disc_index} of {total_discs}"
-    elif len(titles) == 1:
-        label = disc.suggested_label_text.get(disc.distinct_franchises[0])
-        suffix = f" ({label})" if label else ""
-        base = f"{disc.disc_index} {titles[0]}{suffix}" if total_discs > 1 else f"{titles[0]}{suffix}"
-    else:
-        base = f"{disc.disc_index} {' '.join(titles[:2])}"
-    return sanitize_windows_filename(base) + ".etdx"
+        titles = [seg.franchise_name for seg in disc.segments if seg.franchise_name]
+    single_label = ""
+    if len(titles) == 1 and disc.distinct_franchises:
+        single_label = disc.suggested_label_text.get(disc.distinct_franchises[0]) or ""
+    stem = build_disc_stem(
+        titles=titles,
+        disc_index=disc.disc_index,
+        total_discs=total_discs,
+        single_label_suffix=single_label,
+    )
+    return f"{stem}.etdx"
