@@ -25,7 +25,6 @@ import type {
   TextLayer,
 } from "../types";
 import { getDiscDisplayName, hexToRgba, rgbaToCss, rgbaToHex } from "../utils/format";
-import { DiscNameInput } from "./DiscNameInput";
 import {
   EPSON_SIZE,
   PX_PER_MM,
@@ -50,7 +49,6 @@ interface CoverEditorCanvasProps {
   onResetCover: (discIndex: number) => Promise<void>;
   onOpenArtPicker: (franchise: AnimeFranchise, seasonId?: string) => void;
   onArtUploaded: (franchiseId?: string) => void;
-  onRenameDisc?: (discIndex: number, nextName: string | null) => void;
 }
 
 const CANVAS_PX = 760;
@@ -129,7 +127,6 @@ export function CoverEditorCanvas({
   onResetCover,
   onOpenArtPicker,
   onArtUploaded,
-  onRenameDisc,
 }: CoverEditorCanvasProps) {
   const activeDiscs = useMemo(
     () => (plan?.discs ?? []).filter((d) => d.segments.length > 0),
@@ -906,7 +903,7 @@ export function CoverEditorCanvas({
                 type="button"
                 onClick={() => onSelectDiscIdx(d.disc_index)}
                 title={`${discTitle} (${d.media_type})`}
-                className={`inline-flex items-center gap-1.5 max-w-[280px] rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
+                className={`inline-flex items-center gap-1.5 max-w-[360px] rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
                   active
                     ? DISC_TAB_ACCENT[d.media_type]
                     : "bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
@@ -917,13 +914,6 @@ export function CoverEditorCanvas({
               </button>
             );
           })}
-          {onRenameDisc && (
-            <DiscNameInput
-              disc={currentDisc}
-              onRenameDisc={onRenameDisc}
-              className="min-w-[190px] w-64"
-            />
-          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

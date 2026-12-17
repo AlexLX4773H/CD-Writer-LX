@@ -1002,7 +1002,6 @@ export default function App() {
               }}
               onOpenArtPicker={(fr, seasonId) => setArtPickerTarget({ franchise: fr, seasonId })}
               onArtUploaded={(fid) => void handleArtworkSaved(fid)}
-              onRenameDisc={handleRenameDisc}
             />
           )}
         </section>
