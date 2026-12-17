@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import io
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.config import resolve_non_destructive_cd_target_any
 from app.models.cover import CoverConfig
@@ -86,17 +87,21 @@ def try_write_export_to_cd(
 
 
 def _normalize_image_bytes(src_path: Path, target_kind: Literal["bg", "logo"]) -> bytes:
-    suffix = src_path.suffix.lower()
-    if target_kind == "bg" and suffix in {".jpg", ".jpeg"}:
-        return src_path.read_bytes()
-    if target_kind == "logo" and suffix == ".png":
-        return src_path.read_bytes()
-    with Image.open(src_path) as img:
-        buf = io.BytesIO()
+    """Return baseline RGB JPEG (for bg) or RGBA PNG (for logo) bytes, avoiding unnecessary recompression."""
+    raw = src_path.read_bytes()
+    with Image.open(io.BytesIO(raw)) as img:
         if target_kind == "logo":
-            img.convert("RGBA").save(buf, format="PNG")
-        else:
-            img.convert("RGB").save(buf, format="JPEG", quality=92)
+            if img.format == "PNG" and img.mode == "RGBA":
+                return raw
+            buf = io.BytesIO()
+            ImageOps.exif_transpose(img).convert("RGBA").save(buf, format="PNG")
+            return buf.getvalue()
+
+        is_progressive = bool(img.info.get("progressive") or img.info.get("progression"))
+        if img.format == "JPEG" and img.mode == "RGB" and not is_progressive:
+            return raw
+        buf = io.BytesIO()
+        ImageOps.exif_transpose(img).convert("RGB").save(buf, format="JPEG", quality=95, subsampling=0)
         return buf.getvalue()
 
 
@@ -140,7 +145,21 @@ def try_write_disc_artwork_to_cd(
             if s.artwork.logo_png:
                 path_to_fid[str(Path(s.artwork.logo_png))] = fr.id
 
-    collected: dict[tuple[str, Literal["bg", "logo"]], Path] = {}
+    collected: dict[tuple[str, Literal["bg", "logo"]], list[Path]] = {}
+    collected_resolved: dict[tuple[str, Literal["bg", "logo"]], set[Path]] = {}
+
+    def _append_unique(fid: str, kind: Literal["bg", "logo"], path_str: str | None) -> None:
+        if not fid or not path_str or path_str in _BADGE_TOKENS or path_str.startswith("__COLLAGE__:"):
+            return
+        src = Path(path_str)
+        if not src.is_file():
+            return
+        resolved = src.resolve()
+        seen_paths = collected_resolved.setdefault((fid, kind), set())
+        if resolved in seen_paths:
+            return
+        seen_paths.add(resolved)
+        collected.setdefault((fid, kind), []).append(src)
 
     if cover:
         for photo in cover.photos:
@@ -149,25 +168,19 @@ def try_write_disc_artwork_to_cd(
             if photo.role == "background" and photo.image_path.startswith("__COLLAGE__:"):
                 raw_paths = [p for p in photo.image_path[len("__COLLAGE__:") :].split("|") if p]
                 for idx, rp in enumerate(raw_paths):
-                    src = Path(rp)
-                    if not src.is_file():
-                        continue
-                    fid = path_to_fid.get(str(src)) or (
+                    fid = path_to_fid.get(str(Path(rp))) or (
                         ordered_fids[idx] if idx < len(ordered_fids) else ordered_fids[0]
                     )
-                    collected.setdefault((fid, "bg"), src)
+                    _append_unique(fid, "bg", rp)
                 continue
 
             if not photo.image_path:
                 continue
-            src = Path(photo.image_path)
-            if not src.is_file():
-                continue
-            fid = photo.franchise_id or path_to_fid.get(str(src)) or ordered_fids[0]
+            fid = photo.franchise_id or path_to_fid.get(str(Path(photo.image_path))) or ordered_fids[0]
             kind: Literal["bg", "logo"] = "bg" if photo.role == "background" else "logo"
-            collected.setdefault((fid, kind), src)
+            _append_unique(fid, kind, photo.image_path)
 
-    # Supplement any featured anime's missing poster/logo from library seasons
+    # Collect all active and saved variant posters/logos from library seasons for every featured anime
     disc_season_ids_by_fid: dict[str, list[str]] = {}
     if disc:
         for seg in disc.segments:
@@ -183,56 +196,68 @@ def try_write_disc_artwork_to_cd(
             if pref_sids
             else list(fr.seasons)
         )
-        if (fid, "bg") not in collected:
-            for s in ordered_seasons:
-                if s.artwork.background_jpg and Path(s.artwork.background_jpg).is_file():
-                    collected[(fid, "bg")] = Path(s.artwork.background_jpg)
-                    break
-        if (fid, "logo") not in collected:
-            for s in ordered_seasons:
-                if s.artwork.logo_png and Path(s.artwork.logo_png).is_file():
-                    collected[(fid, "logo")] = Path(s.artwork.logo_png)
-                    break
+        for s in ordered_seasons:
+            _append_unique(fid, "bg", s.artwork.background_jpg)
+            for vp in s.artwork.saved_posters:
+                _append_unique(fid, "bg", vp)
+            _append_unique(fid, "logo", s.artwork.logo_png)
+            for vp in s.artwork.saved_logos:
+                _append_unique(fid, "logo", vp)
 
     cd_dir = target_dir / "cd"
+    existing_hashes: set[str] = set()
+    if cd_dir.is_dir():
+        for existing_file in cd_dir.iterdir():
+            if existing_file.is_file() and existing_file.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                try:
+                    existing_hashes.add(hashlib.sha256(existing_file.read_bytes()).hexdigest())
+                except OSError:
+                    pass
+
     newly_written: list[str] = []
     for fid in ordered_fids:
         fr = franchise_by_id.get(fid)
         title = fr.primary_title if fr else fid
         slug = sanitize_windows_filename(title, max_len=60)
         for kind in ("bg", "logo"):
-            src_path = collected.get((fid, kind))
-            if src_path is None or not src_path.is_file():
-                continue
             desired_name = f"{slug}.jpg" if kind == "bg" else f"{slug}.png"
-            key = (str(target_dir), desired_name.lower())
-            if key in seen:
-                continue
-            seen.add(key)
+            for src_path in collected.get((fid, kind), []):
+                if not src_path.is_file():
+                    continue
+                try:
+                    if cd_dir.exists() and src_path.resolve().parent == cd_dir.resolve():
+                        continue
+                    src_key = (str(target_dir), f"src:{src_path.resolve()}".lower())
+                    if src_key in seen:
+                        continue
 
-            try:
-                if src_path.resolve().parent == cd_dir.resolve():
-                    continue
-                if (cd_dir / desired_name).exists():
-                    continue
-                payload = _normalize_image_bytes(src_path, kind)
-                target = resolve_non_destructive_cd_target_any(
-                    container.get_allowed_anime_roots(),
-                    target_dir,
-                    desired_name,
-                )
-                if target is None:
-                    out_warnings.append(
-                        f"Skipped cd/ art write for {desired_name}: '{target_dir}' is outside configured anime roots."
+                    payload = _normalize_image_bytes(src_path, kind)
+                    digest = hashlib.sha256(payload).hexdigest()
+                    hash_key = (str(target_dir), f"sha256:{digest}")
+                    if digest in existing_hashes or hash_key in seen:
+                        seen.add(src_key)
+                        continue
+
+                    target = resolve_non_destructive_cd_target_any(
+                        container.get_allowed_anime_roots(),
+                        target_dir,
+                        desired_name,
                     )
-                    continue
-                if not target.exists():
-                    target.write_bytes(payload)
-                    target_str = str(target)
-                    out_written.append(target_str)
-                    newly_written.append(target_str)
-            except OSError as exc:
-                out_warnings.append(
-                    f"Skipped cd/ art write for {desired_name} (mount may be read-only :ro): {exc}"
-                )
+                    if target is None:
+                        out_warnings.append(
+                            f"Skipped cd/ art write for {desired_name}: '{target_dir}' is outside configured anime roots."
+                        )
+                        continue
+                    if not target.exists():
+                        target.write_bytes(payload)
+                        target_str = str(target)
+                        out_written.append(target_str)
+                        newly_written.append(target_str)
+                        existing_hashes.add(digest)
+                        seen.add(src_key)
+                        seen.add(hash_key)
+                except OSError as exc:
+                    out_warnings.append(
+                        f"Skipped cd/ art write for {desired_name} (mount may be read-only :ro): {exc}"
+                    )
     return newly_written

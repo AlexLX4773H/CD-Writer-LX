@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Literal
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from app.config import (
@@ -141,10 +141,28 @@ def _index_fribb_items(raw_items: list) -> tuple[dict[int, dict], dict[int, dict
     return (by_ani, by_mal)
 
 
+def _poster_resolution_score(width: int | None, height: int | None) -> float:
+    """Reward HD posters (>= 1000 px wide) and strongly demote low-res uploads (< 800 px wide)."""
+    del height  # Aspect ratio already filtered before scoring
+    w = int(width or 0)
+    if w <= 0:
+        return 0.0
+    if w < 800:
+        return -250.0
+    if w >= 1000:
+        return 120.0 + min(w, 2500) / 50.0
+    return w / 100.0
+
+
 def _encode_jpeg(raw: bytes, out_path: Path) -> None:
+    """Persist baseline RGB JPEGs without recompression; convert others at high quality with 4:4:4 chroma."""
     with Image.open(io.BytesIO(raw)) as img:
-        rgb = img.convert("RGB")
-        rgb.save(out_path, format="JPEG", quality=92)
+        is_progressive = bool(img.info.get("progressive") or img.info.get("progression"))
+        if img.format == "JPEG" and img.mode == "RGB" and not is_progressive:
+            out_path.write_bytes(raw)
+            return
+        rgb = ImageOps.exif_transpose(img).convert("RGB")
+        rgb.save(out_path, format="JPEG", quality=96, subsampling=0)
 
 
 def _encode_png(raw: bytes, out_path: Path) -> None:
@@ -537,7 +555,7 @@ class ArtworkFetcher:
                                             width=1000,
                                             height=1426,
                                             likes=likes,
-                                            score=650.0 + lang_boost + season_boost + likes,
+                                            score=650.0 + lang_boost + season_boost + likes + _poster_resolution_score(1000, 1426),
                                             badge=badge,
                                             season_hint=season_hint,
                                         )
@@ -599,7 +617,7 @@ class ArtworkFetcher:
                             is_textless = iso in (None, "", "xx")
                             vote = float(item.get("vote_average") or 0.0)
                             lang_boost = 1000.0 if is_textless else (80.0 if iso == "en" else 20.0)
-                            score = 600.0 + lang_boost + vote * 10.0 + (w / 1000.0)
+                            score = 600.0 + lang_boost + vote * 10.0 + _poster_resolution_score(w, h)
                             posters.append(
                                 ArtworkCandidate(
                                     id=f"tmdb_p_{uuid.uuid4().hex[:8]}",
@@ -665,7 +683,7 @@ class ArtworkFetcher:
                                 is_textless = iso in (None, "", "xx")
                                 vote = float(item.get("vote_average") or 0.0)
                                 lang_boost = 1000.0 if is_textless else (80.0 if iso == "en" else 20.0)
-                                score = 600.0 + 250.0 + lang_boost + vote * 10.0 + (w / 1000.0)
+                                score = 600.0 + 250.0 + lang_boost + vote * 10.0 + _poster_resolution_score(w, h)
                                 posters.append(
                                     ArtworkCandidate(
                                         id=f"tmdb_sp_{uuid.uuid4().hex[:8]}",

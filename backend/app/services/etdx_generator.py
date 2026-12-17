@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import secrets
 import string
 import zipfile
@@ -594,6 +595,74 @@ def _project_info_dict() -> dict:
     }
 
 
+def _safe_etdx_asset_filename(filename: str, ext: str, fallback_stem: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).stem).strip("._-")
+    if not stem:
+        stem = fallback_stem
+    return f"{stem[:64]}{ext}"
+
+
+def _normalize_etdx_image_asset(
+    raw_bytes: bytes,
+    filename: str,
+    is_bg: bool,
+    orig_w: int,
+    orig_h: int,
+    eff_scale_x: float,
+    eff_scale_y: float,
+    resize_stretch: bool,
+) -> tuple[bytes, str, int, int, float] | None:
+    """
+    Validate and normalize an embedded ETDX image asset via PIL so `originalsize`,
+    `crop.rect`, and file format strictly match what Epson Photo+ expects.
+    Preserves baseline RGB JPEG and RGBA PNG bytes untouched when no conversion is needed.
+    """
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as src_img:
+            actual_w = max(1, int(src_img.width))
+            actual_h = max(1, int(src_img.height))
+            if orig_w > 0 and orig_h > 0 and (actual_w != orig_w or actual_h != orig_h):
+                eff_scale_x = eff_scale_x * (orig_w / actual_w)
+                eff_scale_y = eff_scale_y * (orig_h / actual_h)
+
+            fallback_stem = "background" if is_bg else "logo"
+            if resize_stretch:
+                target_w = max(1, int(round(actual_w * eff_scale_x)))
+                target_h = max(1, int(round(actual_h * eff_scale_y)))
+                use_png = (not is_bg) or src_img.mode in ("RGBA", "LA", "P")
+                converted = src_img.convert("RGBA" if use_png else "RGB")
+                resized = converted.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                if use_png:
+                    resized.save(buf, format="PNG")
+                    out_name = _safe_etdx_asset_filename(filename, ".png", fallback_stem)
+                else:
+                    resized.save(buf, format="JPEG", quality=95, subsampling=0)
+                    out_name = _safe_etdx_asset_filename(filename, ".jpg", fallback_stem)
+                return (buf.getvalue(), out_name, target_w, target_h, 1.0)
+
+            if is_bg:
+                out_name = _safe_etdx_asset_filename(filename, ".jpg", fallback_stem)
+                if (
+                    src_img.format == "JPEG"
+                    and src_img.mode == "RGB"
+                    and not src_img.info.get("progressive")
+                ):
+                    return (raw_bytes, out_name, actual_w, actual_h, eff_scale_x)
+                buf = io.BytesIO()
+                src_img.convert("RGB").save(buf, format="JPEG", quality=95, subsampling=0)
+                return (buf.getvalue(), out_name, actual_w, actual_h, eff_scale_x)
+
+            out_name = _safe_etdx_asset_filename(filename, ".png", fallback_stem)
+            if src_img.format == "PNG" and src_img.mode == "RGBA":
+                return (raw_bytes, out_name, actual_w, actual_h, eff_scale_x)
+            buf = io.BytesIO()
+            src_img.convert("RGBA").save(buf, format="PNG")
+            return (buf.getvalue(), out_name, actual_w, actual_h, eff_scale_x)
+    except Exception:
+        return None
+
+
 def generate_etdx_bytes(cover: CoverConfig) -> bytes:
     """Serialize a `CoverConfig` into a valid Epson Photo+ 4.0.4.0 `.etdx` DEFLATE ZIP archive."""
     epson_tpl_id = "DL_007" if cover.template_id == "DL_007" else "DL_001"
@@ -635,41 +704,52 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
         w, h = photo.originalsize
         eff_scale_x = float(photo.scale)
         eff_scale_y = float(photo.scale_y) if photo.scale_y is not None else eff_scale_x
-        out_w, out_h, out_scale = w, h, eff_scale_x
+        resize_stretch = photo.scale_y is not None and abs(eff_scale_y - eff_scale_x) > 1e-4
+        is_bg = photo.role == "background"
 
-        if photo.scale_y is not None and abs(eff_scale_y - eff_scale_x) > 1e-4:
-            target_w = max(1, int(round(w * eff_scale_x)))
-            target_h = max(1, int(round(h * eff_scale_y)))
-            try:
-                with Image.open(io.BytesIO(raw_bytes)) as src_img:
-                    fmt = "PNG" if filename.lower().endswith(".png") or src_img.mode in ("RGBA", "LA", "P") else "JPEG"
-                    converted = src_img.convert("RGBA" if fmt == "PNG" else "RGB")
-                    stretched = converted.resize((target_w, target_h), Image.Resampling.LANCZOS)
-                    s_buf = io.BytesIO()
-                    if fmt == "PNG":
-                        stretched.save(s_buf, format="PNG")
-                    else:
-                        stretched.save(s_buf, format="JPEG", quality=92)
-                    raw_bytes = s_buf.getvalue()
-                    out_w, out_h, out_scale = target_w, target_h, 1.0
-            except Exception:
-                pass
+        normalized = _normalize_etdx_image_asset(
+            raw_bytes=raw_bytes,
+            filename=filename,
+            is_bg=is_bg,
+            orig_w=w,
+            orig_h=h,
+            eff_scale_x=eff_scale_x,
+            eff_scale_y=eff_scale_y,
+            resize_stretch=resize_stretch,
+        )
+        if normalized is None and is_bg:
+            fallback_bytes = _make_placeholder_poster_bytes(photo.franchise_id)
+            normalized = _normalize_etdx_image_asset(
+                raw_bytes=fallback_bytes,
+                filename=f"{photo.franchise_id}_poster.jpg",
+                is_bg=True,
+                orig_w=1000,
+                orig_h=1426,
+                eff_scale_x=eff_scale_x,
+                eff_scale_y=eff_scale_y,
+                resize_stretch=resize_stretch,
+            )
+        if normalized is None:
+            continue
+
+        raw_bytes, filename, out_w, out_h, out_scale = normalized
 
         zip_asset_path = f"{page_id}/{asset_id}/{filename}"
         embedded_assets.append((zip_asset_path, raw_bytes))
 
+        use_frame = epson_tpl_id == "DL_007" and photo.frame_index in (1, 2)
         entry: dict = {
             "imagepath": f"{asset_id}\\{filename}",
             "originalsize": [out_w, out_h],
             "center": [float(photo.center[0]), float(photo.center[1])],
             "scale": float(out_scale),
-            "crop": {} if photo.frame_index is not None else {"type": 1, "rect": [0, 0, max(1, out_w - 1), max(1, out_h - 1)]},
+            "crop": {} if use_frame else {"type": 1, "rect": [0, 0, max(1, out_w - 1), max(1, out_h - 1)]},
             "apfInfo": {"mode": "standard", "level": 5},
             "workSpaceNumber": 1,
             "zindex": int(photo.zindex),
         }
-        if photo.frame_index is not None:
-            entry["frameIndex"] = int(photo.frame_index)
+        if use_frame:
+            entry["frameIndex"] = int(photo.frame_index)  # type: ignore[arg-type]
         photo_entries.append(entry)
 
     msg_entries = [

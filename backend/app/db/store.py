@@ -49,7 +49,7 @@ class AppSettings(BaseModel):
     avoid_orphan_single_episode: bool = True
     default_font: str = "Pristina"
     save_fetched_art_to_cd_folder: bool = False
-    save_exports_to_cd_folder: bool = False
+    save_exports_to_cd_folder: bool = True
     per_season_artwork: bool = False
     save_multiple_art_variants: bool = False
     print_presets: list[PrintMediaPreset] = Field(default_factory=_default_print_presets)
@@ -191,7 +191,7 @@ class AppStore:
             return default
         merged = default.model_dump()
         for k, v in stored.items():
-            if k == "_custom_anime_roots":
+            if k in {"_custom_anime_roots", "_custom_save_exports"}:
                 continue
             if k in _API_KEY_FIELDS:
                 # Prefer explicit non-empty DB value; fallback to runtime env / build default
@@ -202,6 +202,8 @@ class AppStore:
                     merged[k] = v
             else:
                 merged[k] = v
+        if not stored.get("_custom_save_exports"):
+            merged["save_exports_to_cd_folder"] = default.save_exports_to_cd_folder
         return AppSettings.model_validate(merged)
 
     def get_public_settings(self) -> SettingsPublicResponse:
@@ -246,6 +248,7 @@ class AppStore:
         current = self.get_settings()
         stored = self._load_stored_settings_dict()
         was_custom_roots = bool(stored.get("_custom_anime_roots"))
+        was_custom_save_exports = bool(stored.get("_custom_save_exports"))
         data = current.model_dump()
         # Never persist baked/default API keys into SQLite; only keep keys explicitly entered by user.
         for key in _API_KEY_FIELDS:
@@ -319,6 +322,9 @@ class AppStore:
         updated = AppSettings.model_validate(data)
         payload_dict = updated.model_dump()
         payload_dict["_custom_anime_roots"] = was_custom_roots or ("anime_roots" in patch)
+        payload_dict["_custom_save_exports"] = was_custom_save_exports or (
+            "save_exports_to_cd_folder" in patch
+        )
         with self._lock, self._connect() as conn:
             conn.execute(
                 """

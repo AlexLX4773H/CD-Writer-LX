@@ -19,9 +19,15 @@ import type {
   DiscSegment,
   LibraryIndex,
   MediaType,
+  PrintMediaPreset,
   RecommendedCompilation,
   SettingsPublicResponse,
 } from "./types";
+import {
+  applyPrintPresetToCover,
+  computeDefaultBackgroundScale,
+  computeDefaultLogoScale,
+} from "./utils/coverSizing";
 
 const THEME_STORAGE_KEY = "cdwriter_theme_v1";
 const RECOMMEND_PAGE_SIZE = 4;
@@ -60,6 +66,8 @@ export default function App() {
   const coversByDiscRef = useRef<Record<number, CoverConfig>>({});
   coversByDiscRef.current = coversByDisc;
   const lastDiscSigRef = useRef<Record<number, string>>({});
+  const refreshedArtFranchisesRef = useRef<Set<string>>(new Set());
+  const jobFranchisesRef = useRef<Record<string, Set<string>>>({});
 
   const [activeTab, setActiveTab] = useState<"plan" | "cover">("plan");
   const [selectedCoverDiscIdx, setSelectedCoverDiscIdx] = useState<number>(1);
@@ -100,6 +108,7 @@ export default function App() {
       ]);
       setLibrary(lib);
       setSettings(pubSettings);
+      return { lib, pubSettings };
     } finally {
       setScanning(false);
     }
@@ -116,6 +125,9 @@ export default function App() {
       excludedTarget: Set<string>
     ): Promise<BurnPlan | null> => {
       if (!libTarget) return null;
+      const refreshedFids = new Set(refreshedArtFranchisesRef.current);
+      refreshedArtFranchisesRef.current.clear();
+      const refreshAllArt = refreshedFids.has("*");
       const seasonIds = Array.from(selectedSeasonIds);
       const excludedIds = Array.from(excludedTarget);
       const lockedIds = lockOrder ? sortedFranchiseIdsRef.current : [];
@@ -142,13 +154,39 @@ export default function App() {
           const freshCov = await api.getDefaultCover({ disc: d, plan_id: nextPlan.plan_id });
 
           if (existingCover && prevSig === sig) {
-            // Preserve manual positions/scale/BD/U edits when only library artwork refreshed
+            // Preserve manual positions/scale/BD/U edits, while populating or refreshing updated artwork
             const freshBySlot = new Map(freshCov.photos.map((p) => [p.slot_id, p]));
+            const outerMm = existingCover.outer_diameter_mm || freshCov.outer_diameter_mm || 118;
             const updatedPhotos = existingCover.photos.map((p) => {
-              const fp = freshBySlot.get(p.slot_id);
-              if (!fp || p.role === "badge") return p;
-              if (!p.image_path && fp.image_path) {
-                return { ...p, image_path: fp.image_path, filename: fp.filename, originalsize: fp.originalsize };
+              if (p.role === "badge") return p;
+              const slotMatch = freshBySlot.get(p.slot_id);
+              const fp =
+                (slotMatch && (!p.franchise_id || slotMatch.franchise_id === p.franchise_id)
+                  ? slotMatch
+                  : undefined) ??
+                freshCov.photos.find(
+                  (cand) => cand.role === p.role && cand.franchise_id === p.franchise_id
+                );
+              if (!fp || !fp.image_path) return p;
+              const isNewForSlot = !p.image_path && Boolean(fp.image_path);
+              const isRefreshed =
+                refreshAllArt || (Boolean(p.franchise_id) && refreshedFids.has(p.franchise_id));
+              if (isNewForSlot || isRefreshed) {
+                const sameSlot =
+                  fp.slot_id === p.slot_id && freshCov.template_id === existingCover.template_id;
+                const nextScale = sameSlot
+                  ? fp.scale
+                  : p.role === "background"
+                    ? computeDefaultBackgroundScale(fp.originalsize, existingCover.template_id, outerMm)
+                    : computeDefaultLogoScale(fp.originalsize, existingCover.template_id);
+                return {
+                  ...p,
+                  image_path: fp.image_path,
+                  filename: fp.filename,
+                  originalsize: fp.originalsize,
+                  scale: nextScale,
+                  scale_y: sameSlot ? fp.scale_y : null,
+                };
               }
               return p;
             });
@@ -223,6 +261,37 @@ export default function App() {
   const runningJobIdsKey = runningArtJobs.map((j) => j.job_id).join(",");
   const [cancellingJobIds, setCancellingJobIds] = useState<Set<string>>(() => new Set());
 
+  const recordJobFranchises = useCallback((job: BulkFetchStatus) => {
+    const bucket = (jobFranchisesRef.current[job.job_id] ??= new Set<string>());
+    if (job.current_franchise_id) bucket.add(job.current_franchise_id);
+    for (const fid of job.active_franchise_ids ?? []) {
+      if (fid) bucket.add(fid);
+    }
+  }, []);
+
+  const queueCompletedJobRefreshes = useCallback(
+    (completedJobs: BulkFetchStatus[], previousJobs: BulkFetchStatus[] = []) => {
+      for (const upd of completedJobs) {
+        const oldJob = previousJobs.find((j) => j.job_id === upd.job_id);
+        const ids = new Set<string>(jobFranchisesRef.current[upd.job_id] ?? []);
+        for (const src of [oldJob, upd]) {
+          if (!src) continue;
+          if (src.current_franchise_id) ids.add(src.current_franchise_id);
+          for (const fid of src.active_franchise_ids ?? []) {
+            if (fid) ids.add(fid);
+          }
+        }
+        delete jobFranchisesRef.current[upd.job_id];
+        if (ids.size === 0 || upd.job_kind === "bulk") {
+          refreshedArtFranchisesRef.current.add("*");
+        } else {
+          for (const fid of ids) refreshedArtFranchisesRef.current.add(fid);
+        }
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     if (!runningJobIdsKey) return;
     const idsToPoll = runningJobIdsKey.split(",").filter(Boolean);
@@ -230,7 +299,12 @@ export default function App() {
       try {
         const latestList = await Promise.all(idsToPoll.map((jid) => api.getBulkJob(jid)));
         const previous = artJobsRef.current;
-        const savedWork = latestList.some((upd) => {
+        for (const upd of latestList) {
+          if (upd.status === "running") {
+            recordJobFranchises(upd);
+          }
+        }
+        const completedWithArt = latestList.filter((upd) => {
           const oldJob = previous.find((job) => job.job_id === upd.job_id);
           return (
             oldJob?.status === "running" &&
@@ -241,9 +315,10 @@ export default function App() {
         setArtJobs((prev) =>
           prev.map((oldJob) => latestList.find((item) => item.job_id === oldJob.job_id) ?? oldJob)
         );
-        if (savedWork) {
-          setArtCacheBust((n) => n + 1);
+        if (completedWithArt.length > 0) {
           const lib = await api.getLibrary();
+          queueCompletedJobRefreshes(completedWithArt, previous);
+          setArtCacheBust((n) => n + 1);
           setLibrary(lib);
         }
       } catch {
@@ -251,7 +326,7 @@ export default function App() {
       }
     }, 600);
     return () => clearInterval(timer);
-  }, [runningJobIdsKey]);
+  }, [runningJobIdsKey, recordJobFranchises, queueCompletedJobRefreshes]);
 
   const resetRecommendations = useCallback(() => {
     setRecommendations([]);
@@ -456,7 +531,16 @@ export default function App() {
   };
 
   const handleJobStarted = (job: BulkFetchStatus) => {
+    recordJobFranchises(job);
     setArtJobs((prev) => [...prev.filter((j) => j.status === "running" || j.job_id === job.job_id), job]);
+    if (job.status !== "running" && (job.succeeded > 0 || job.completed > 0)) {
+      void (async () => {
+        const lib = await api.getLibrary();
+        queueCompletedJobRefreshes([job]);
+        setArtCacheBust((n) => n + 1);
+        setLibrary(lib);
+      })();
+    }
   };
 
   const handleCancelArtworkJob = async (jobId: string) => {
@@ -469,8 +553,9 @@ export default function App() {
       const updated = await api.cancelArtworkJob(jobId);
       setArtJobs((prev) => prev.map((j) => (j.job_id === jobId ? updated : j)));
       if (updated.succeeded > 0 || updated.completed > 0) {
-        setArtCacheBust((n) => n + 1);
         const lib = await api.getLibrary();
+        queueCompletedJobRefreshes([updated], artJobsRef.current);
+        setArtCacheBust((n) => n + 1);
         setLibrary(lib);
       }
     } catch {
@@ -498,8 +583,12 @@ export default function App() {
         prev.map((j) => updatedList.find((u) => u.job_id === j.job_id) ?? j)
       );
       if (updatedList.some((u) => u.succeeded > 0 || u.completed > 0)) {
-        setArtCacheBust((n) => n + 1);
         const lib = await api.getLibrary();
+        queueCompletedJobRefreshes(
+          updatedList.filter((u) => u.succeeded > 0 || u.completed > 0),
+          artJobsRef.current
+        );
+        setArtCacheBust((n) => n + 1);
         setLibrary(lib);
       }
     } catch {
@@ -513,35 +602,61 @@ export default function App() {
     }
   };
 
-  const handleArtworkSaved = async () => {
-    setArtCacheBust((n) => n + 1);
+  const handleArtworkSaved = async (franchiseId?: string) => {
     const lib = await api.getLibrary();
+    refreshedArtFranchisesRef.current.add(franchiseId || "*");
+    setArtCacheBust((n) => n + 1);
     setLibrary(lib);
   };
 
   const handleSettingsSaved = async () => {
-    await loadLibrary(true);
-    await recomputePlan();
+    const { lib, pubSettings } = await loadLibrary(true);
+    const activePreset =
+      pubSettings.default_print_preset_id && pubSettings.print_presets
+        ? pubSettings.print_presets.find((p) => p.id === pubSettings.default_print_preset_id)
+        : null;
+    if (activePreset) {
+      const next: Record<number, CoverConfig> = {};
+      for (const [k, cov] of Object.entries(coversByDiscRef.current)) {
+        next[Number(k)] = applyPrintPresetToCover(cov, activePreset);
+      }
+      coversByDiscRef.current = next;
+      setCoversByDisc(next);
+    }
+    await computePlanWith(lib, excludedEpisodeIds);
   };
 
-  const handleSelectDefaultPrintPreset = useCallback(async (presetId: string): Promise<boolean> => {
-    setSettings((prev) =>
-      prev ? { ...prev, default_print_preset_id: presetId } : prev
-    );
-    try {
-      const updated = await api.updateSettings({ default_print_preset_id: presetId });
-      setSettings(updated);
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+  const handleSelectPrintPresetForAllDiscs = useCallback(
+    async (preset: PrintMediaPreset): Promise<boolean> => {
+      setCoversByDisc((prev) => {
+        const next: Record<number, CoverConfig> = {};
+        for (const [k, cov] of Object.entries(prev)) {
+          next[Number(k)] = applyPrintPresetToCover(cov, preset);
+        }
+        coversByDiscRef.current = next;
+        return next;
+      });
+      setSettings((prev) =>
+        prev ? { ...prev, default_print_preset_id: preset.id } : prev
+      );
+      try {
+        const updated = await api.updateSettings({ default_print_preset_id: preset.id });
+        setSettings(updated);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    []
+  );
 
   const handleArtworkCacheCleared = async () => {
     setArtJobs([]);
+    jobFranchisesRef.current = {};
     lastDiscSigRef.current = {};
-    setArtCacheBust((n) => n + 1);
     const lib = await api.getLibrary();
+    refreshedArtFranchisesRef.current.add("*");
+    setArtCacheBust((n) => n + 1);
     setLibrary(lib);
   };
 
@@ -837,7 +952,7 @@ export default function App() {
               onUpdateCover={(idx, cov) =>
                 setCoversByDisc((prev) => ({ ...prev, [idx]: cov }))
               }
-              onSelectDefaultPrintPreset={handleSelectDefaultPrintPreset}
+              onSelectPrintPreset={handleSelectPrintPresetForAllDiscs}
               onResetCover={async (discIdx) => {
                 if (!plan) return;
                 const disc = plan.discs.find((d) => d.disc_index === discIdx);
@@ -850,7 +965,7 @@ export default function App() {
                 setCoversByDisc((prev) => ({ ...prev, [discIdx]: fresh }));
               }}
               onOpenArtPicker={(fr, seasonId) => setArtPickerTarget({ franchise: fr, seasonId })}
-              onArtUploaded={() => void handleArtworkSaved()}
+              onArtUploaded={(fid) => void handleArtworkSaved(fid)}
             />
           )}
         </section>
@@ -868,7 +983,7 @@ export default function App() {
         open={exportOpen}
         plan={plan}
         coversByDisc={coversByDisc}
-        defaultSaveToCd={settings?.save_exports_to_cd_folder ?? false}
+        defaultSaveToCd={settings?.save_exports_to_cd_folder ?? true}
         onOpenRenameLongFiles={() => {
           pendingExportCallbackRef.current = null;
           setPendingExportMode(null);

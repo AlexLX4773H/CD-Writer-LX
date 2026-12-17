@@ -315,10 +315,19 @@ export function ArtworkPickerModal({
                           alt="Poster candidate"
                           className="aspect-[2/3] w-full object-cover bg-[var(--bg-subtle)]"
                         />
-                        {p.is_textless && (
-                          <span className="absolute top-1.5 left-1.5 rounded bg-emerald-700/90 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-white shadow">
-                            No Title
-                          </span>
+                        {(p.is_textless || (p.width && p.width < 800)) && (
+                          <div className="absolute top-1.5 left-1.5 flex flex-col items-start gap-1">
+                            {p.is_textless && (
+                              <span className="rounded bg-emerald-700/90 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-white shadow">
+                                No Title
+                              </span>
+                            )}
+                            {p.width && p.width < 800 && (
+                              <span className="rounded bg-amber-600/95 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-white shadow">
+                                Low Res
+                              </span>
+                            )}
+                          </div>
                         )}
                         <div className="p-1.5 text-[10px] bg-[var(--bg-card)] border-t border-[var(--border-hairline)] flex items-center justify-between gap-1 tabular-nums">
                           <span className="font-semibold text-[var(--dvd-ink)] truncate">{p.badge}</span>

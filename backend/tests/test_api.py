@@ -763,3 +763,78 @@ def test_long_path_detection_and_confirmation_episode_rename_flow(tmp_path: Path
     dxp_text = dxp_file.read_text(encoding="utf-8-sig")
     assert proposed_names[long_ep7.name] in dxp_text
     assert proposed_names[long_ep10.name] in dxp_text
+
+
+def test_export_writes_all_saved_posters_and_logos_to_cd_and_deduplicates(tmp_path: Path):
+    import hashlib
+
+    anime_root = tmp_path / "anime"
+    cfg_root = tmp_path / "config"
+    exp_root = tmp_path / "exports"
+    show_dir = anime_root / "Anime_1" / "Multi Art Show"
+    show_dir.mkdir(parents=True)
+    ep = show_dir / "Multi Art Show - 01.mkv"
+    ep.write_bytes(b"v" * (20 * 1024 * 1024))
+
+    container = AppContainer(
+        config_root=cfg_root,
+        anime_root=anime_root,
+        export_root=exp_root,
+    )
+    client = TestClient(create_app(container=container))
+
+    lib = client.get("/api/library").json()
+    fr = lib["franchises"][0]
+    art_dir = cfg_root / "artwork" / fr["id"]
+    art_dir.mkdir(parents=True)
+    poster1 = art_dir / "poster.jpg"
+    poster2 = art_dir / "poster_2.jpg"
+    logo1 = art_dir / "logo.png"
+    logo2 = art_dir / "logo_2.png"
+    Image.new("RGB", (1000, 1426), (30, 60, 120)).save(poster1, format="JPEG", quality=95)
+    Image.new("RGB", (1200, 1800), (190, 60, 80)).save(poster2, format="JPEG", quality=95)
+    Image.new("RGBA", (800, 310), (220, 220, 50, 255)).save(logo1, format="PNG")
+    Image.new("RGBA", (900, 340), (60, 210, 190, 255)).save(logo2, format="PNG")
+
+    lib = client.post("/api/library/scan").json()
+    sid = lib["franchises"][0]["seasons"][0]["id"]
+    plan = client.post("/api/plan/compute", json={"selected_season_ids": [sid], "discs": ["DVD"]}).json()
+    cov = client.post("/api/covers/default", json={"disc": plan["discs"][0]}).json()
+
+    # Switch active cover background to poster_2
+    cov["photos"][0]["image_path"] = str(poster2)
+    cov["photos"][0]["filename"] = "poster_2.jpg"
+
+    res1 = client.post(
+        "/api/export/bundle",
+        json={"plan": plan, "covers": [cov], "job_name": "multi_variants", "save_to_cd_folder": True},
+    )
+    assert res1.status_code == 200
+    body1 = res1.json()
+    cd_dir = show_dir / "cd"
+    written_names = {Path(p).name for p in body1["cd_written_paths"]}
+    assert {"Multi Art Show.jpg", "Multi Art Show_1.jpg", "Multi Art Show.png", "Multi Art Show_1.png"}.issubset(
+        written_names
+    )
+    # Active 2nd poster gets primary Multi Art Show.jpg, 1st poster gets Multi Art Show_1.jpg
+    assert hashlib.sha256((cd_dir / "Multi Art Show.jpg").read_bytes()).hexdigest() == hashlib.sha256(
+        poster2.read_bytes()
+    ).hexdigest()
+    assert hashlib.sha256((cd_dir / "Multi Art Show_1.jpg").read_bytes()).hexdigest() == hashlib.sha256(
+        poster1.read_bytes()
+    ).hexdigest()
+
+    # Re-exporting must deduplicate identical content hashes without adding _2 copies
+    res2 = client.post(
+        "/api/export/bundle",
+        json={"plan": plan, "covers": [cov], "job_name": "multi_variants_2", "save_to_cd_folder": True},
+    )
+    assert res2.status_code == 200
+    written_art_2 = [
+        p
+        for p in res2.json()["cd_written_paths"]
+        if Path(p).suffix.lower() in {".jpg", ".png"}
+    ]
+    assert written_art_2 == []
+    assert not (cd_dir / "Multi Art Show_2.jpg").exists()
+    assert not (cd_dir / "Multi Art Show_2.png").exists()

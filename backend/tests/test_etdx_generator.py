@@ -484,3 +484,68 @@ def test_sd_badge_asset_and_manual_render(tmp_path: Path):
 
     png_bytes = render_disc_print_png(cover)
     assert png_bytes.startswith(b"\x89PNG")
+
+
+def test_etdx_normalizes_mismatched_originalsize_and_non_jpeg_poster(tmp_path: Path):
+    from PIL import Image
+    from app.models.cover import CoverConfig, PhotoLayer
+
+    art_dir = tmp_path / "art_multi"
+    art_dir.mkdir(parents=True)
+    poster_png = art_dir / "poster 2 (alt).png"
+    logo_png = art_dir / "logo.png"
+    Image.new("RGBA", (1200, 1800), (180, 90, 60, 255)).save(poster_png, format="PNG")
+    Image.new("RGBA", (800, 300), (240, 240, 240, 255)).save(logo_png, format="PNG")
+
+    cover = CoverConfig(
+        disc_index=1,
+        template_id="DL_001",
+        inner_diameter_mm=20.0,
+        outer_diameter_mm=118.0,
+        featured_franchise_ids=["f1"],
+        photos=[
+            PhotoLayer(
+                slot_id="bg_full",
+                role="background",
+                side="full",
+                franchise_id="f1",
+                image_path=str(poster_png),
+                filename="poster 2 (alt).png",
+                originalsize=[1000, 1426],  # stale dims from prior poster
+                center=[0.0, 0.0],
+                scale=1.5,
+                zindex=1001,
+            ),
+            PhotoLayer(
+                slot_id="logo_full",
+                role="logo",
+                side="full",
+                franchise_id="f1",
+                image_path=str(logo_png),
+                filename="logo.png",
+                originalsize=[800, 300],
+                center=[0.0, 280.0],
+                scale=0.8,
+                zindex=1002,
+            ),
+        ],
+    )
+
+    raw_etdx = generate_etdx_bytes(cover)
+    with zipfile.ZipFile(io.BytesIO(raw_etdx)) as zf:
+        page_id = json.loads(zf.read("page.json").decode("utf-8"))[0]
+        info = json.loads(zf.read(f"{page_id}/_info.json").decode("utf-8"))
+        bg_entry = info["editedPaperSize"]["photos"][0]
+        assert bg_entry["originalsize"] == [1200, 1800]
+        assert bg_entry["crop"]["rect"] == [0, 0, 1199, 1799]
+        assert "frameIndex" not in bg_entry["crop"]
+        assert abs(bg_entry["scale"] - (1.5 * 1000 / 1200)) < 1e-4
+        zip_rel = bg_entry["imagepath"].replace("\\", "/")
+        assert zip_rel.endswith(".jpg")
+        assert "(" not in zip_rel and ")" not in zip_rel
+
+        embedded_bg = zf.read(f"{page_id}/{zip_rel}")
+        with Image.open(io.BytesIO(embedded_bg)) as img:
+            assert img.format == "JPEG"
+            assert img.mode == "RGB"
+            assert img.size == (1200, 1800)

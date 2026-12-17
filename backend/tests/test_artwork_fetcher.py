@@ -569,3 +569,67 @@ def test_failed_fribb_fetch_is_retried(tmp_path: Path):
             assert fribb_attempts["n"] == 2
 
     asyncio.run(run())
+
+
+def test_artwork_fetcher_hd_poster_beats_low_res_and_preserves_baseline_jpeg(tmp_path: Path):
+    import io
+    from PIL import Image
+    from app.services.artwork_fetcher import _encode_jpeg
+
+    # 1. Valid baseline RGB JPEG bytes are saved untouched without recompression
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 96), (95, 130, 175)).save(buf, format="JPEG", quality=91)
+    baseline_raw = buf.getvalue()
+    out_jpg = tmp_path / "preserved.jpg"
+    _encode_jpeg(baseline_raw, out_jpg)
+    assert out_jpg.read_bytes() == baseline_raw
+
+    # 2. HD textless TMDB poster outranks <800 px textless TMDB poster even with fewer votes
+    cfg = tmp_path / "config"
+    anime_root = tmp_path / "anime"
+    anime_root.mkdir()
+    store = AppStore(cfg / "app.db")
+    (cfg / "cache").mkdir(parents=True)
+    (cfg / "cache" / "anime-list-full.json").write_text("[]", encoding="utf-8")
+
+    fr = _make_franchise(fid="fr_quality", title="Quality Anime")
+    fr.external_ids.tmdb_id = 77777
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "api.themoviedb.org/3/tv/77777/images" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "posters": [
+                        {
+                            "file_path": "/lowres_smudged.jpg",
+                            "iso_639_1": None,
+                            "width": 700,
+                            "height": 1000,
+                            "vote_average": 8.5,
+                        },
+                        {
+                            "file_path": "/hd_crisp.jpg",
+                            "iso_639_1": None,
+                            "width": 2000,
+                            "height": 3000,
+                            "vote_average": 2.0,
+                        },
+                    ],
+                    "logos": [],
+                },
+            )
+        return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            fetcher = ArtworkFetcher(store=store, config_root=cfg, anime_root=anime_root, client=client)
+            cands = await fetcher.get_candidates(fr, AppSettings(tmdb_api_key="t-key"))
+            assert len(cands.posters) == 2
+            assert cands.posters[0].url.endswith("/hd_crisp.jpg")
+            assert cands.posters[0].width == 2000
+            assert cands.posters[1].url.endswith("/lowres_smudged.jpg")
+            assert cands.posters[1].width == 700
+
+    asyncio.run(run())

@@ -236,3 +236,33 @@ def test_default_print_preset_persists_and_clears_across_reopen(tmp_path: Path):
     store2.update_settings(SettingsUpdateRequest(default_print_preset_id=None))
     store3 = AppStore(db_path)
     assert store3.get_settings().default_print_preset_id is None
+
+
+def test_save_exports_to_cd_defaults_true_and_respects_explicit_false(tmp_path: Path):
+    import json
+    import sqlite3
+
+    db_path = tmp_path / "app.db"
+    store = AppStore(db_path)
+    assert store.get_settings().save_exports_to_cd_folder is True
+    assert store.get_public_settings().save_exports_to_cd_folder is True
+
+    # Simulate legacy app.db without _custom_save_exports marker
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('app_settings', ?, '2026-01-01T00:00:00Z')",
+            (json.dumps({"save_exports_to_cd_folder": False}),),
+        )
+    migrated_store = AppStore(db_path)
+    assert migrated_store.get_settings().save_exports_to_cd_folder is True
+
+    # Unrelated update keeps save_exports_to_cd_folder defaulted to True
+    migrated_store.update_settings(SettingsUpdateRequest(safety_margin_percent=1.5))
+    assert migrated_store.get_settings().save_exports_to_cd_folder is True
+
+    # Explicit user opt-out is persisted across reopens and subsequent unrelated updates
+    migrated_store.update_settings(SettingsUpdateRequest(save_exports_to_cd_folder=False))
+    reopened = AppStore(db_path)
+    assert reopened.get_settings().save_exports_to_cd_folder is False
+    reopened.update_settings(SettingsUpdateRequest(safety_margin_percent=2.0))
+    assert reopened.get_settings().save_exports_to_cd_folder is False

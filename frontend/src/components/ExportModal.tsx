@@ -21,7 +21,7 @@ export function ExportModal({
   open,
   plan,
   coversByDisc,
-  defaultSaveToCd = false,
+  defaultSaveToCd = true,
   onOpenRenameLongFiles,
   onRequestRenameForExport,
   onClose,
@@ -118,7 +118,7 @@ export function ExportModal({
             <span>
               <span className="font-semibold">Also copy exported files + artwork into anime `cd/` folder</span>
               <span className="block text-[11px] text-[var(--ink-muted)] mt-0.5">
-                Writes `.dxp` / `.etdx` plus active poster (`.jpg`) &amp; logo (`.png`) additively into the first anime&apos;s first/lowest season `cd/` subfolder (requires `:rw` mount in Docker).
+                Writes `.dxp` / `.etdx` plus all saved posters (`.jpg`) &amp; logos (`.png`) additively into each anime&apos;s first/lowest season `cd/` subfolder (requires `:rw` mount in Docker).
               </span>
             </span>
           </label>
