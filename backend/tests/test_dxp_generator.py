@@ -2,7 +2,14 @@ import xml.etree.ElementTree as ET
 
 from app.models.library import EpisodeItem
 from app.models.planner import DiscSegment, PlannedDisc
-from app.services.dxp_generator import generate_dxp_bytes, to_windows_path
+from app.services.dxp_generator import (
+    CDBURNERXP_MAX_PATH,
+    build_dxp_filename,
+    cd_dxp_filename_limit,
+    dxp_filename_budget,
+    generate_dxp_bytes,
+    to_windows_path,
+)
 
 
 def test_to_windows_path_translation():
@@ -170,3 +177,63 @@ def test_generate_dxp_translates_multiple_source_roots():
         r"L:\Anime\Anime_1\Show A\Show A - 01.mkv",
         r"D:\MoreAnime\Show B\Show B - 01.mkv",
     ]
+
+
+def _named_disc(names: list[str]) -> PlannedDisc:
+    segments = []
+    for index, name in enumerate(names, start=1):
+        segments.append(
+            DiscSegment(
+                franchise_id=f"f{index}",
+                franchise_name=name,
+                season_id=f"s{index}",
+                season_folder_name=name,
+                season_relative_dir=name,
+                season_container_dir=f"/media/anime/{name}",
+                season_mtime="2026-08-18 21:15:18",
+                season_number=1,
+                kind="season",
+                episodes=[],
+                segment_size_bytes=1,
+                ep_start=1.0,
+                ep_end=1.0,
+            )
+        )
+    return PlannedDisc(
+        disc_index=1,
+        media_type="DVD",
+        usable_capacity_bytes=4_620_000_000,
+        used_bytes=1,
+        remaining_bytes=1,
+        fill_percent=1.0,
+        segments=segments,
+        distinct_franchises=[seg.franchise_id for seg in segments],
+        suggested_label_text={seg.franchise_id: None for seg in segments},
+    )
+
+
+def test_dxp_filename_fits_cdburnerxp_path_for_love_unseen_cd_folder():
+    love = "Love Unseen Beneath the Clear Night Sky (Toumei na Yoru ni Kakeru Kimi to, Me ni Mienai Koi wo Shita)"
+    pharmacy = "Parallel World Pharmacy (Isekai Yakkyoku)"
+    cd_dir = rf"L:\Anime\Anime_1\{love}\cd"
+    # The opened file was this directory plus the uncapped 163-character name: 285 characters.
+    assert len(cd_dir) + 1 == 122
+
+    disc = _named_disc([love, pharmacy])
+    uncapped = build_dxp_filename(disc, total_discs=1)
+    assert len(cd_dir) + 1 + len(uncapped) == 285
+
+    budget = dxp_filename_budget(cd_dir)
+    assert budget == CDBURNERXP_MAX_PATH - len(cd_dir) - 1
+    assert cd_dxp_filename_limit(cd_dir, disc_index=1, total_discs=1) == budget
+
+    capped = build_dxp_filename(disc, total_discs=1, max_filename_len=budget)
+    assert capped.endswith(" [Disc 1 of 1].dxp")
+    assert len(cd_dir) + 1 + len(capped) <= CDBURNERXP_MAX_PATH
+    assert len(capped) <= budget
+
+
+def test_cd_dxp_filename_limit_rejects_folder_too_deep_for_short_name():
+    cd_dir = "L:\\" + ("a" * 250)
+    assert len(cd_dir) == 253
+    assert cd_dxp_filename_limit(cd_dir, disc_index=1, total_discs=1) is None
