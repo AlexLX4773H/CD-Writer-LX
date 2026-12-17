@@ -20,6 +20,7 @@ import { formatBytes } from "../utils/format";
 interface LibrarySidebarProps {
   library: LibraryIndex | null;
   selectedSeasonIds: Set<string>;
+  excludedEpisodeIds?: Set<string>;
   lastDiscRemainingBytes: number;
   fittingFranchiseIds?: string[];
   fittingSeasonIds?: string[];
@@ -27,6 +28,7 @@ interface LibrarySidebarProps {
   artCacheBust: number;
   onToggleSeason: (seasonId: string) => void;
   onToggleFranchise: (franchise: AnimeFranchise) => void;
+  onRestoreSeasonEpisodes?: (seasonId: string) => void;
   onClearSelection: () => void;
   onOpenArtPicker: (franchise: AnimeFranchise, seasonId?: string) => void;
   onSortedOrderChange?: (franchiseIds: string[]) => void;
@@ -59,6 +61,7 @@ function loadSavedSort(): { sortBy: SortField; sortDir: SortDir } {
 export function LibrarySidebar({
   library,
   selectedSeasonIds,
+  excludedEpisodeIds,
   lastDiscRemainingBytes,
   fittingFranchiseIds,
   fittingSeasonIds,
@@ -66,6 +69,7 @@ export function LibrarySidebar({
   artCacheBust,
   onToggleSeason,
   onToggleFranchise,
+  onRestoreSeasonEpisodes,
   onClearSelection,
   onOpenArtPicker,
   onSortedOrderChange,
@@ -144,8 +148,15 @@ export function LibrarySidebar({
       return true;
     });
 
+    const isFranchiseSelected = (fr: AnimeFranchise) =>
+      fr.seasons.some((s) => !s.is_empty && selectedSeasonIds.has(s.id));
+
     const mult = sortDir === "asc" ? 1 : -1;
     list.sort((a, b) => {
+      const selA = isFranchiseSelected(a) ? 1 : 0;
+      const selB = isFranchiseSelected(b) ? 1 : 0;
+      if (selA !== selB) return selB - selA;
+
       let cmp = 0;
       if (sortBy === "name") {
         cmp = a.primary_title.localeCompare(b.primary_title, undefined, { sensitivity: "base" });
@@ -186,6 +197,13 @@ export function LibrarySidebar({
   };
 
   const rootCount = library?.roots.filter((r) => r.enabled).length ?? 0;
+  const selectedInViewCount = useMemo(
+    () =>
+      filteredAndSorted.filter((fr) =>
+        fr.seasons.some((s) => !s.is_empty && selectedSeasonIds.has(s.id))
+      ).length,
+    [filteredAndSorted, selectedSeasonIds]
+  );
 
   return (
     <section className="flex flex-col rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] overflow-hidden h-[calc(100vh-158px)] min-h-[540px]">
@@ -313,11 +331,16 @@ export function LibrarySidebar({
               : "No anime match the current search or filters."}
           </div>
         ) : (
-          filteredAndSorted.map((fr) => {
+          filteredAndSorted.map((fr, idx) => {
             const nonEmptySeasons = fr.seasons.filter((s) => !s.is_empty);
             const selectedCount = nonEmptySeasons.filter((s) => selectedSeasonIds.has(s.id)).length;
             const allSelected = nonEmptySeasons.length > 0 && selectedCount === nonEmptySeasons.length;
             const someSelected = selectedCount > 0 && !allSelected;
+            const isSelected = selectedCount > 0;
+            const prevFr = idx > 0 ? filteredAndSorted[idx - 1] : null;
+            const prevSelected = prevFr
+              ? prevFr.seasons.some((s) => !s.is_empty && selectedSeasonIds.has(s.id))
+              : false;
             const isExpanded = !!expanded[fr.id];
             const fitsRemaining = selectedCount === 0 && fitsWholeFranchise(fr);
             const hasFullArt = fr.has_poster && fr.has_logo;
@@ -325,7 +348,24 @@ export function LibrarySidebar({
             const posterPath = fr.seasons.find((s) => s.artwork.background_jpg)?.artwork.background_jpg;
 
             return (
-              <div key={fr.id} className="bg-[var(--bg-card)]">
+              <div
+                key={fr.id}
+                className={
+                  isSelected
+                    ? "bg-[var(--bg-card)] border-l-[3px] border-l-[var(--dvd-accent)]"
+                    : "bg-[var(--bg-card)]"
+                }
+              >
+                {idx === 0 && isSelected && (
+                  <div className="flex items-center justify-between bg-[var(--dvd-tint)] px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--dvd-ink)] border-b border-[var(--border-hairline)]">
+                    <span>Selected Anime ({selectedInViewCount})</span>
+                  </div>
+                )}
+                {idx > 0 && !isSelected && prevSelected && (
+                  <div className="bg-[var(--bg-subtle)] px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[var(--ink-muted)] border-b border-[var(--border-hairline)]">
+                    Library
+                  </div>
+                )}
                 <div className="flex items-start gap-2.5 p-2.5 hover:bg-[var(--bg-subtle)] transition-colors">
                   <button
                     type="button"
@@ -539,6 +579,18 @@ export function LibrarySidebar({
                           </button>
 
                           <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                            {isChecked &&
+                              excludedEpisodeIds &&
+                              season.episodes.some((ep) => excludedEpisodeIds.has(ep.id)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => onRestoreSeasonEpisodes?.(season.id)}
+                                  className="rounded border border-[var(--bd-border)] bg-[var(--bd-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--bd-ink)] hover:brightness-95"
+                                  title="Restore removed episodes for this season"
+                                >
+                                  Restore
+                                </button>
+                              )}
                             {fr.seasons.length > 1 && (
                               <button
                                 type="button"
@@ -552,7 +604,12 @@ export function LibrarySidebar({
                               </button>
                             )}
                             <span className="text-[11px] text-[var(--ink-muted)]">
-                              {season.episode_count} eps · {formatBytes(season.total_size_bytes)}
+                              {isChecked &&
+                              excludedEpisodeIds &&
+                              season.episodes.some((ep) => excludedEpisodeIds.has(ep.id))
+                                ? `${season.episodes.filter((ep) => !excludedEpisodeIds.has(ep.id)).length}/${season.episode_count} eps`
+                                : `${season.episode_count} eps`}{" "}
+                              · {formatBytes(season.total_size_bytes)}
                             </span>
                           </div>
                         </div>

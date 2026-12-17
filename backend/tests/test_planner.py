@@ -242,3 +242,116 @@ def test_recommend_caps_at_4_anime_per_disc_and_guards_fitting():
     assert plan_full4.unselected_fitting_suggestions == []
     assert plan_full4.fitting_franchise_ids == []
     assert recommend_content_for_discs(lib, ["BD"], settings, already_selected_season_ids=sel4) == []
+
+
+def test_recommend_caps_single_anime_at_2_options_and_paginates():
+    settings = AppSettings()
+    # One "dominant" 2.10 GB show pairs to ~99% with 10 ~2.3-2.5 GB partner shows on 1 DVD (4.62 GB).
+    # Without the 2-option-per-anime cap, all top 4 options would contain Dominant Show.
+    dominant = _make_franchise("dom", "Dominant Show", [(1, 10, 210_000_000)])  # 2.10 GB
+    partners = [
+        _make_franchise(f"p{i}", f"Partner {i}", [(1, 10, 250_000_000 - i * 2_000_000)])
+        for i in range(10)
+    ]
+    # Add medium 1.5 GB shows so 3-title packs also exist after partners pair up
+    mediums = [
+        _make_franchise(f"m{i}", f"Medium {i}", [(1, 5, 300_000_000)])
+        for i in range(6)
+    ]
+    lib = _build_lib([dominant, *partners, *mediums])
+
+    page1 = recommend_content_for_discs(lib, ["DVD"], settings, limit=4, offset=0)
+    page2 = recommend_content_for_discs(lib, ["DVD"], settings, limit=4, offset=4)
+    page3 = recommend_content_for_discs(lib, ["DVD"], settings, limit=4, offset=8)
+
+    assert len(page1) == 4
+    assert len(page2) == 4
+    assert len(page3) >= 1
+
+    # Dominant Show must appear in <= 2 options on Page 1 and <= 2 across ALL pages combined
+    all_pages = [*page1, *page2, *page3]
+    assert sum(1 for r in page1 if "Dominant Show" in r.franchise_names) <= 2
+
+    title_counts: dict[str, int] = {}
+    seen_sets: set[frozenset[str]] = set()
+    for rec in all_pages:
+        fkey = frozenset(rec.selected_season_ids)
+        assert fkey not in seen_sets
+        seen_sets.add(fkey)
+        verified = compute_burn_plan(lib, rec.selected_season_ids, ["DVD"], settings)
+        assert verified.overflow_bytes == 0
+        for name in rec.franchise_names:
+            title_counts[name] = title_counts.get(name, 0) + 1
+            assert title_counts[name] <= 2
+
+    # Partial-season mode must also count a multi-season franchise at most twice overall
+    multi = _make_franchise("multi", "Multi Season Show", [(1, 10, 210_000_000), (2, 10, 210_000_000)])
+    lib_partial = _build_lib([multi, *partners[:5]])
+    partial_recs = recommend_content_for_discs(
+        lib_partial,
+        ["DVD"],
+        settings,
+        allow_partial_franchise_seasons=True,
+        limit=10,
+        offset=0,
+    )
+    multi_count = sum(1 for r in partial_recs if "Multi Season Show" in r.franchise_names)
+    assert multi_count <= 2
+
+
+def test_compute_burn_plan_and_combos_with_excluded_episodes():
+    settings = AppSettings()
+    f1 = _make_franchise("alderamin", "Alderamin on the Sky", [(1, 10, 260_000_000)])  # 2.60 GB
+    f2 = _make_franchise("legend", "I Became a Legend", [(1, 12, 450_000_000)])       # 5.40 GB (12 * 450 MB)
+    f3 = _make_franchise("extra", "Extra Show", [(1, 8, 500_000_000)])                 # 4.00 GB
+    lib = _build_lib([f1, f2, f3])
+
+    plan_full = compute_burn_plan(lib, ["alderamin_s1", "legend_s1"], ["DVD", "DVD"], settings)
+    assert plan_full.overflow_bytes == 0
+    assert len(plan_full.discs[0].segments) == 2
+    assert len(plan_full.discs[1].segments) == 1
+    disc2_seg = plan_full.discs[1].segments[0]
+    assert disc2_seg.franchise_id == "legend"
+    disc2_ep_ids = [ep.id for ep in disc2_seg.episodes]
+    assert len(disc2_ep_ids) == 8  # Ep 5..12 on Disc 2 (2.60 + 4*0.45 = 4.40 GB on Disc 1)
+
+    # Removing Disc 2's segment keeps Disc 1 intact (Alderamin + Legend Ep 1-4) and frees Disc 2
+    plan_trimmed = compute_burn_plan(
+        lib,
+        ["alderamin_s1", "legend_s1"],
+        ["DVD", "DVD"],
+        settings,
+        excluded_episode_ids=disc2_ep_ids,
+    )
+    assert plan_trimmed.overflow_bytes == 0
+    assert plan_trimmed.total_selected_bytes == 4_400_000_000
+    assert len(plan_trimmed.discs[0].segments) == 2
+    assert plan_trimmed.discs[0].segments[1].is_partial_season is True
+    assert plan_trimmed.discs[0].suggested_label_text["legend"] == "1.1 - 1.4"
+    assert plan_trimmed.discs[1].segments == []
+    assert plan_trimmed.discs[1].used_bytes == 0
+
+    # Suggest combos reflects the reduced 4.40 GB size (1 DVD fits!)
+    combos = suggest_combos(lib, ["alderamin_s1", "legend_s1"], settings, excluded_episode_ids=disc2_ep_ids)
+    assert combos[0].discs == ["DVD"]
+
+    # Top-up recommendations use the freed Disc 2 capacity and can suggest Extra Show (4.00 GB)
+    top_ups = recommend_content_for_discs(
+        lib,
+        ["DVD", "DVD"],
+        settings,
+        already_selected_season_ids=["alderamin_s1", "legend_s1"],
+        excluded_episode_ids=disc2_ep_ids,
+    )
+    assert len(top_ups) >= 1
+    assert any("Extra Show" in rec.franchise_names for rec in top_ups)
+    verified = compute_burn_plan(
+        lib,
+        top_ups[0].selected_season_ids,
+        ["DVD", "DVD"],
+        settings,
+        excluded_episode_ids=disc2_ep_ids,
+    )
+    assert verified.overflow_bytes == 0
+    allocated_ep_ids = {ep.id for d in verified.discs for s in d.segments for ep in s.episodes}
+    assert set(disc2_ep_ids).isdisjoint(allocated_ep_ids)

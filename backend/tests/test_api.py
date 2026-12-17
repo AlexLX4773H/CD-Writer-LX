@@ -553,3 +553,80 @@ def test_export_and_save_png_copy_poster_and_logo_to_cd_plus_sd_asset(tmp_path: 
     assert r_dxp.status_code == 200
     assert (e2 / "cd" / "DXP Art Show.jpg").is_file()
     assert (e2 / "cd" / "DXP Art Show.png").is_file()
+
+
+def test_recommend_pagination_diversity_and_excluded_episodes_api(tmp_path: Path):
+    anime_root = tmp_path / "anime"
+    cfg_root = tmp_path / "config"
+    exp_root = tmp_path / "exports"
+
+    # Dominant 400 KB show + 6 partner 500-550 KB shows against a 1_000_000 B CD capacity
+    dom = anime_root / "Dominant Show"
+    dom.mkdir(parents=True)
+    (dom / "Dominant Show - 01.mkv").write_bytes(b"d" * 200_000)
+    (dom / "Dominant Show - 02.mkv").write_bytes(b"d" * 200_000)
+
+    for i in range(6):
+        p = anime_root / f"Partner {i}"
+        p.mkdir(parents=True)
+        (p / f"Partner {i} - 01.mkv").write_bytes(b"p" * (280_000 - i * 5_000))
+        (p / f"Partner {i} - 02.mkv").write_bytes(b"p" * (280_000 - i * 5_000))
+
+    container = AppContainer(anime_root=anime_root, config_root=cfg_root, export_root=exp_root)
+    client = TestClient(create_app(container=container))
+
+    r_set = client.put(
+        "/api/settings",
+        json={"media_capacities": {"CD": 1_000_000, "DVD": 4_620_000_000, "BD": 24_200_000_000}},
+    )
+    assert r_set.status_code == 200
+
+    # Page 1 + Page 2 pagination via offset/limit
+    r_p1 = client.post(
+        "/api/plan/recommend-content",
+        json={"discs": ["CD"], "selected_season_ids": [], "offset": 0, "limit": 5},
+    )
+    assert r_p1.status_code == 200
+    p1_raw = r_p1.json()
+    assert len(p1_raw) == 5  # 4 items + 1 peek confirms hasMore
+
+    r_p2 = client.post(
+        "/api/plan/recommend-content",
+        json={"discs": ["CD"], "selected_season_ids": [], "offset": 4, "limit": 5},
+    )
+    assert r_p2.status_code == 200
+    p2_raw = r_p2.json()
+    assert len(p2_raw) >= 1
+
+    combined = [*p1_raw[:4], *p2_raw[:4]]
+    counts: dict[str, int] = {}
+    seen_ids: set[str] = set()
+    for rec in combined:
+        assert rec["id"] not in seen_ids
+        seen_ids.add(rec["id"])
+        for name in rec["franchise_names"]:
+            counts[name] = counts.get(name, 0) + 1
+            assert counts[name] <= 2
+
+    # Compute plan & exclude 1 episode on /api/plan/compute + /api/plan/suggest-combos
+    lib = client.get("/api/library").json()
+    dom_fr = next(f for f in lib["franchises"] if f["primary_title"] == "Dominant Show")
+    dom_sid = dom_fr["seasons"][0]["id"]
+    ep2_id = dom_fr["seasons"][0]["episodes"][1]["id"]
+
+    r_plan = client.post(
+        "/api/plan/compute",
+        json={"selected_season_ids": [dom_sid], "discs": ["CD"], "excluded_episode_ids": [ep2_id]},
+    )
+    assert r_plan.status_code == 200
+    plan = r_plan.json()
+    assert plan["total_allocated_bytes"] == 200_000
+    assert plan["discs"][0]["segments"][0]["is_partial_season"] is True
+    assert len(plan["discs"][0]["segments"][0]["episodes"]) == 1
+
+    r_combos = client.post(
+        "/api/plan/suggest-combos",
+        json={"selected_season_ids": [dom_sid], "excluded_episode_ids": [ep2_id]},
+    )
+    assert r_combos.status_code == 200
+    assert r_combos.json()[0]["waste_bytes"] == 800_000

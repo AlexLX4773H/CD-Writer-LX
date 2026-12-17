@@ -150,18 +150,27 @@ export const api = {
     lock_franchise_order?: boolean;
     franchise_order_override?: string[] | null;
     forced_breaks?: string[] | null;
+    excluded_episode_ids?: string[];
   }) => apiJson<BurnPlan>("/api/plan/compute", { method: "POST", body: JSON.stringify(payload) }),
 
-  suggestCombos: (selectedSeasonIds: string[]) =>
+  suggestCombos: (selectedSeasonIds: string[], excludedEpisodeIds?: string[]) =>
     apiJson<ComboSuggestion[]>("/api/plan/suggest-combos", {
       method: "POST",
-      body: JSON.stringify({ selected_season_ids: selectedSeasonIds }),
+      body: JSON.stringify({
+        selected_season_ids: selectedSeasonIds,
+        ...(excludedEpisodeIds && excludedEpisodeIds.length > 0
+          ? { excluded_episode_ids: excludedEpisodeIds }
+          : {}),
+      }),
     }),
 
   recommendContent: (payload: {
     discs: MediaType[];
     selected_season_ids: string[];
     allow_partial_franchise_seasons?: boolean;
+    offset?: number;
+    limit?: number;
+    excluded_episode_ids?: string[];
   }) =>
     apiJson<RecommendedCompilation[]>("/api/plan/recommend-content", {
       method: "POST",

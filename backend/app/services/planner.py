@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import itertools
 import uuid
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from app.models.planner import (
 )
 
 MAX_RECOMMENDED_ANIME_PER_DISC = 4
+MAX_RECOMMENDATIONS_PER_ANIME = 2
 
 
 @dataclass
@@ -341,16 +343,34 @@ def compute_burn_plan(
     lock_franchise_order: bool = False,
     franchise_order_override: list[str] | None = None,
     forced_breaks: list[str] | None = None,
+    excluded_episode_ids: list[str] | None = None,
 ) -> BurnPlan:
     selected_set = set(selected_season_ids)
     forced_set = set(forced_breaks or [])
+    excluded_set = set(excluded_episode_ids or [])
     capacities = [settings.effective_capacity_bytes(d) for d in discs]
 
     # Build contiguous franchise blocks preserving season order within each franchise
     blocks_by_fid: dict[str, _FranchiseBlock] = {}
     ordered_fids: list[str] = []
     for franchise in library.franchises:
-        sel_seasons = [s for s in franchise.seasons if s.id in selected_set and not s.is_empty and s.episodes]
+        sel_seasons: list[SeasonEntry] = []
+        for s in franchise.seasons:
+            if s.id not in selected_set or s.is_empty or not s.episodes:
+                continue
+            if excluded_set:
+                active_eps = [ep for ep in s.episodes if ep.id not in excluded_set]
+                if not active_eps:
+                    continue
+                if len(active_eps) != len(s.episodes):
+                    s = s.model_copy(
+                        update={
+                            "episodes": active_eps,
+                            "total_size_bytes": sum(ep.size_bytes for ep in active_eps),
+                            "episode_count": len(active_eps),
+                        }
+                    )
+            sel_seasons.append(s)
         if not sel_seasons:
             continue
         blocks_by_fid[franchise.id] = _FranchiseBlock(
@@ -605,14 +625,18 @@ def suggest_combos(
     library: LibraryIndex,
     selected_season_ids: list[str],
     settings: AppSettings,
+    excluded_episode_ids: list[str] | None = None,
 ) -> list[ComboSuggestion]:
     selected_set = set(selected_season_ids)
-    total_selected = sum(
-        s.total_size_bytes
-        for f in library.franchises
-        for s in f.seasons
-        if s.id in selected_set and not s.is_empty
-    )
+    excluded_set = set(excluded_episode_ids or [])
+    total_selected = 0
+    for f in library.franchises:
+        for s in f.seasons:
+            if s.id in selected_set and not s.is_empty:
+                if excluded_set:
+                    total_selected += sum(ep.size_bytes for ep in s.episodes if ep.id not in excluded_set)
+                else:
+                    total_selected += s.total_size_bytes
     if total_selected == 0:
         dvd_cap = settings.effective_capacity_bytes("DVD")
         return [
@@ -773,6 +797,41 @@ def _build_recommend_units(
     return units
 
 
+def _best_pair_for_budget(
+    units_asc: list[_RecommendUnit],
+    excluded_fids: set[str],
+    budget: int,
+) -> tuple[_RecommendUnit, _RecommendUnit] | None:
+    """Find the highest-sum disjoint-franchise pair fitting within `budget` in O(N)."""
+    filtered = [u for u in units_asc if u.franchise.id not in excluded_fids and u.size_bytes <= budget]
+    if len(filtered) < 2:
+        return None
+    lo = 0
+    hi = len(filtered) - 1
+    best_sum = -1
+    best_pair: tuple[_RecommendUnit, _RecommendUnit] | None = None
+    while lo < hi:
+        u_lo = filtered[lo]
+        u_hi = filtered[hi]
+        tot = u_lo.size_bytes + u_hi.size_bytes
+        if tot > budget:
+            hi -= 1
+            continue
+        if u_lo.franchise.id == u_hi.franchise.id:
+            if hi - 1 > lo and filtered[hi - 1].franchise.id != u_lo.franchise.id:
+                cand_tot = u_lo.size_bytes + filtered[hi - 1].size_bytes
+                if cand_tot <= budget and cand_tot > best_sum:
+                    best_sum = cand_tot
+                    best_pair = (u_lo, filtered[hi - 1])
+            lo += 1
+            continue
+        if tot > best_sum:
+            best_sum = tot
+            best_pair = (u_lo, u_hi)
+        lo += 1
+    return best_pair
+
+
 def recommend_content_for_discs(
     library: LibraryIndex,
     discs: list[MediaType],
@@ -780,25 +839,38 @@ def recommend_content_for_discs(
     already_selected_season_ids: list[str] | None = None,
     allow_partial_franchise_seasons: bool = False,
     limit: int = 4,
+    offset: int = 0,
+    max_options_per_anime: int = MAX_RECOMMENDATIONS_PER_ANIME,
+    excluded_episode_ids: list[str] | None = None,
 ) -> list[RecommendedCompilation]:
     """
     Recommend optimal anime/season compilations to fill the chosen optical discs
-    without overflow, respecting episode boundaries and franchise contiguity.
+    without overflow, respecting episode boundaries, franchise contiguity, and
+    capping how many recommended options each anime franchise may appear in.
     """
-    if not discs:
+    if not discs or limit <= 0:
         return []
 
+    offset = max(0, offset)
+    max_options_per_anime = max(1, max_options_per_anime)
+    excluded_list = list(excluded_episode_ids or [])
     selected_init = list(already_selected_season_ids or [])
-    selected_set = set(selected_init)
+
     base_plan = compute_burn_plan(
         library=library,
         selected_season_ids=selected_init,
         discs=discs,
         settings=settings,
+        excluded_episode_ids=excluded_list,
     )
     if base_plan.overflow_bytes > 0:
         return []
 
+    if excluded_list:
+        active_sids = {seg.season_id for d in base_plan.discs for seg in d.segments}
+        selected_init = [sid for sid in selected_init if sid in active_sids]
+
+    selected_set = set(selected_init)
     total_cap = base_plan.total_capacity_bytes
     remaining_budget = max(0, total_cap - base_plan.total_selected_bytes)
     if remaining_budget <= 0:
@@ -815,6 +887,29 @@ def recommend_content_for_discs(
 
     base_disc_franchises = [set(d.distinct_franchises) for d in base_plan.discs]
     base_total_fids = len({fid for s in base_disc_franchises for fid in s})
+    max_stack_add = max(1, MAX_RECOMMENDED_ANIME_PER_DISC * len(discs) - base_total_fids)
+    default_strat: Literal["max_fill", "top_up", "clean_cover", "compact_pack"] = (
+        "top_up" if selected_set else "max_fill"
+    )
+
+    def _project_score(chosen_units: list[_RecommendUnit]) -> tuple[float, tuple[str, ...]]:
+        added_bytes = sum(u.size_bytes for u in chosen_units)
+        proj_total = base_plan.total_allocated_bytes + added_bytes
+        fill_pct = round((proj_total / total_cap) * 100.0, 1) if total_cap > 0 else 0.0
+        if len(discs) == 1:
+            est_max_f = base_total_fids + len(chosen_units)
+        else:
+            est_max_f = max(1, (base_total_fids + len(chosen_units) + len(discs) - 1) // len(discs))
+        whole_bonus = sum(1 for u in chosen_units if u.is_whole_franchise)
+        rem_bytes = max(0, total_cap - proj_total)
+        score = (
+            fill_pct * 100.0
+            + (150.0 if est_max_f <= 2 else 0.0)
+            + whole_bonus * 25.0
+            - rem_bytes / 1e9
+        )
+        tie_key = tuple(sorted(s.id for u in chosen_units for s in u.seasons))
+        return score, tie_key
 
     def _greedy_candidates(
         ordered_units: list[_RecommendUnit],
@@ -824,7 +919,7 @@ def recommend_content_for_discs(
         eff_per_disc = min(MAX_RECOMMENDED_ANIME_PER_DISC, max(1, max_franchises_per_disc))
         max_total_franchises = max(1, eff_per_disc * len(discs) - base_total_fids)
 
-        for start_idx in range(min(len(ordered_units), 24)):
+        for start_idx in range(min(len(ordered_units), 64)):
             chosen: list[_RecommendUnit] = []
             used_fids: set[str] = set()
             used_bytes = 0
@@ -841,123 +936,184 @@ def recommend_content_for_discs(
                 combos.append(chosen)
         return combos
 
-    # Generate diverse candidate pools
-    by_size_desc = sorted(
-        units,
-        key=lambda u: (1 if u.is_whole_franchise else 0, u.size_bytes),
-        reverse=True,
-    )
-    by_size_asc = sorted(
-        units,
-        key=lambda u: (0 if u.is_whole_franchise else 1, u.size_bytes),
-    )
+    def _generate_candidates(
+        active_units: list[_RecommendUnit],
+    ) -> list[tuple[float, tuple[str, ...], Literal["max_fill", "top_up", "clean_cover", "compact_pack"], list[_RecommendUnit]]]:
+        by_size_desc = sorted(
+            active_units,
+            key=lambda u: (1 if u.is_whole_franchise else 0, u.size_bytes, u.franchise.id),
+            reverse=True,
+        )
+        by_size_asc = sorted(
+            active_units,
+            key=lambda u: (0 if u.is_whole_franchise else 1, u.size_bytes, u.franchise.id),
+        )
+        units_pure_asc = sorted(active_units, key=lambda u: (u.size_bytes, u.franchise.id))
 
-    raw_pools: list[tuple[Literal["max_fill", "top_up", "clean_cover", "compact_pack"], list[_RecommendUnit]]] = []
-    default_strat: Literal["max_fill", "top_up", "clean_cover", "compact_pack"] = (
-        "top_up" if selected_set else "max_fill"
-    )
+        raw_pools: list[tuple[Literal["max_fill", "top_up", "clean_cover", "compact_pack"], list[_RecommendUnit]]] = []
 
-    for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=MAX_RECOMMENDED_ANIME_PER_DISC):
-        raw_pools.append((default_strat, grp))
-    for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=3):
-        raw_pools.append((default_strat, grp))
-    for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=2):
-        raw_pools.append(("top_up" if selected_set else "clean_cover", grp))
-    for grp in _greedy_candidates(by_size_asc, max_franchises_per_disc=MAX_RECOMMENDED_ANIME_PER_DISC):
-        raw_pools.append(("top_up" if selected_set else "compact_pack", grp))
+        # 1. Single-unit fits
+        for u in by_size_desc:
+            if u.size_bytes <= remaining_budget:
+                raw_pools.append((default_strat, [u]))
 
-    # Pairwise & bounded 3..4-title search over top largest units for tight <= 4/disc fills
-    max_stack_add = max(1, MAX_RECOMMENDED_ANIME_PER_DISC * len(discs) - base_total_fids)
-    top_units = by_size_desc[:40]
-    pair_candidates: list[tuple[int, list[_RecommendUnit]]] = []
-    for i, u1 in enumerate(top_units):
-        if u1.size_bytes <= remaining_budget:
-            pair_candidates.append((u1.size_bytes, [u1]))
+        # 2. Pairwise candidates (keep top pairs overall + top pairs per active franchise)
         if max_stack_add >= 2:
-            for u2 in top_units[i + 1 :]:
-                if u1.franchise.id == u2.franchise.id:
-                    continue
-                tot = u1.size_bytes + u2.size_bytes
-                if tot <= remaining_budget:
-                    pair_candidates.append((tot, [u1, u2]))
-    pair_candidates.sort(key=lambda x: x[0], reverse=True)
-    for _, grp in pair_candidates[:10]:
-        raw_pools.append(("top_up" if selected_set else "clean_cover", grp))
+            if len(by_size_desc) <= 180:
+                pair_source = by_size_desc
+            else:
+                seen_src: set[tuple[str, ...]] = set()
+                pair_source = []
+                for u in [*by_size_desc[:120], *units_pure_asc[:60]]:
+                    ukey = tuple(s.id for s in u.seasons)
+                    if ukey not in seen_src:
+                        seen_src.add(ukey)
+                        pair_source.append(u)
 
-    # Extend mid-sized pairs/seeds to crisp 3-unit and 4-unit packs (still capped <= 4/disc)
-    if max_stack_add >= 3:
-        seed_groups: list[list[_RecommendUnit]] = [grp for _, grp in pair_candidates[:12]]
-        # Also seed pairs around ~half and ~quarter of remaining budget so 3-4 shows of medium size fill 95%+
-        quarter_target = remaining_budget // 4
-        quarter_sorted = sorted(units, key=lambda u: abs(u.size_bytes - quarter_target))
-        for q_seed in quarter_sorted[:8]:
-            seed_groups.append([q_seed])
-        for seed in seed_groups:
-            cur = list(seed)
-            cur_fids = {u.franchise.id for u in cur}
-            cur_bytes = sum(u.size_bytes for u in cur)
-            while len(cur) < min(max_stack_add, MAX_RECOMMENDED_ANIME_PER_DISC * len(discs)):
-                rem = remaining_budget - cur_bytes
-                nxt = next(
-                    (
-                        u
-                        for u in by_size_desc
-                        if u.franchise.id not in cur_fids and u.size_bytes <= rem
-                    ),
-                    None,
-                )
-                if nxt is None:
-                    break
-                cur.append(nxt)
-                cur_fids.add(nxt.franchise.id)
-                cur_bytes += nxt.size_bytes
-            if len(cur) >= 3:
-                strat_name: Literal["max_fill", "top_up", "clean_cover", "compact_pack"] = (
-                    "top_up" if selected_set else "compact_pack"
-                )
-                raw_pools.append((strat_name, cur))
+            scored_pairs: list[tuple[float, tuple[str, ...], list[_RecommendUnit]]] = []
+            for i, u1 in enumerate(pair_source):
+                for u2 in pair_source[i + 1 :]:
+                    if u1.franchise.id == u2.franchise.id:
+                        continue
+                    if u1.size_bytes + u2.size_bytes <= remaining_budget:
+                        grp = [u1, u2]
+                        sc, tk = _project_score(grp)
+                        scored_pairs.append((sc, tk, grp))
+            scored_pairs.sort(key=lambda item: (-item[0], item[1]))
 
-    verified: list[tuple[float, RecommendedCompilation]] = []
-    seen_season_sets: set[frozenset[str]] = set()
+            pair_strat: Literal["max_fill", "top_up", "clean_cover", "compact_pack"] = (
+                "top_up" if selected_set else "clean_cover"
+            )
+            per_fid_pair_counts: dict[str, int] = {}
+            kept_pair_sigs: set[tuple[str, ...]] = set()
+            for idx_p, (_, tk, grp) in enumerate(scored_pairs):
+                f1, f2 = grp[0].franchise.id, grp[1].franchise.id
+                if idx_p < 250 or per_fid_pair_counts.get(f1, 0) < 3 or per_fid_pair_counts.get(f2, 0) < 3:
+                    if tk not in kept_pair_sigs:
+                        kept_pair_sigs.add(tk)
+                        raw_pools.append((pair_strat, grp))
+                        per_fid_pair_counts[f1] = per_fid_pair_counts.get(f1, 0) + 1
+                        per_fid_pair_counts[f2] = per_fid_pair_counts.get(f2, 0) + 1
 
-    for strat, chosen_units in raw_pools:
+        # 3. Tight 3-title & 4-title packs via O(N) two-pointer search
+        if max_stack_add >= 3:
+            pack_strat: Literal["max_fill", "top_up", "clean_cover", "compact_pack"] = (
+                "top_up" if selected_set else "compact_pack"
+            )
+            third_target = remaining_budget // 3
+            third_sorted = sorted(active_units, key=lambda u: (abs(u.size_bytes - third_target), u.franchise.id))
+            seed_singles: list[_RecommendUnit] = []
+            seen_seed_sids: set[tuple[str, ...]] = set()
+            for u in [*third_sorted[:15], *[u for u in by_size_desc if u.size_bytes <= int(remaining_budget * 0.85)][:20]]:
+                ukey = tuple(s.id for s in u.seasons)
+                if ukey not in seen_seed_sids:
+                    seen_seed_sids.add(ukey)
+                    seed_singles.append(u)
+            for s1 in seed_singles:
+                pair = _best_pair_for_budget(units_pure_asc, {s1.franchise.id}, remaining_budget - s1.size_bytes)
+                if pair is not None:
+                    raw_pools.append((pack_strat, [s1, pair[0], pair[1]]))
+
+        if max_stack_add >= 4:
+            pack_strat = "top_up" if selected_set else "compact_pack"
+            half_target = remaining_budget // 2
+            mid_pairs: list[tuple[int, list[_RecommendUnit]]] = []
+            quarter_target = remaining_budget // 4
+            q_units = sorted(active_units, key=lambda u: (abs(u.size_bytes - quarter_target), u.franchise.id))[:30]
+            for i, u1 in enumerate(q_units):
+                for u2 in q_units[i + 1 :]:
+                    if u1.franchise.id == u2.franchise.id:
+                        continue
+                    tot = u1.size_bytes + u2.size_bytes
+                    if tot <= int(remaining_budget * 0.75):
+                        mid_pairs.append((abs(tot - half_target), [u1, u2]))
+            mid_pairs.sort(key=lambda item: item[0])
+            for _, seed_pair in mid_pairs[:25]:
+                s1, s2 = seed_pair
+                rem = remaining_budget - s1.size_bytes - s2.size_bytes
+                pair = _best_pair_for_budget(units_pure_asc, {s1.franchise.id, s2.franchise.id}, rem)
+                if pair is not None:
+                    raw_pools.append((pack_strat, [s1, s2, pair[0], pair[1]]))
+
+            # Also keep greedy extension from quarter-sized seeds for >4-title multi-disc stacks
+            for q_seed in q_units[:8]:
+                cur = [q_seed]
+                cur_fids = {q_seed.franchise.id}
+                cur_bytes = q_seed.size_bytes
+                while len(cur) < min(max_stack_add, MAX_RECOMMENDED_ANIME_PER_DISC * len(discs)):
+                    rem = remaining_budget - cur_bytes
+                    nxt = next(
+                        (u for u in by_size_desc if u.franchise.id not in cur_fids and u.size_bytes <= rem),
+                        None,
+                    )
+                    if nxt is None:
+                        break
+                    cur.append(nxt)
+                    cur_fids.add(nxt.franchise.id)
+                    cur_bytes += nxt.size_bytes
+                if len(cur) >= 3:
+                    raw_pools.append((pack_strat, cur))
+
+        # 4. Multi-disc / general greedy packs
+        for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=MAX_RECOMMENDED_ANIME_PER_DISC):
+            raw_pools.append((default_strat, grp))
+        for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=3):
+            raw_pools.append((default_strat, grp))
+        for grp in _greedy_candidates(by_size_desc, max_franchises_per_disc=2):
+            raw_pools.append(("top_up" if selected_set else "clean_cover", grp))
+        for grp in _greedy_candidates(by_size_asc, max_franchises_per_disc=MAX_RECOMMENDED_ANIME_PER_DISC):
+            raw_pools.append(("top_up" if selected_set else "compact_pack", grp))
+
+        deduped: list[
+            tuple[float, tuple[str, ...], Literal["max_fill", "top_up", "clean_cover", "compact_pack"], list[_RecommendUnit]]
+        ] = []
+        seen_local: set[frozenset[str]] = set()
+        for strat, grp in raw_pools:
+            added_ids = [s.id for u in grp for s in u.seasons]
+            if not added_ids:
+                continue
+            fkey = frozenset([*selected_init, *added_ids])
+            if fkey in seen_season_sets or fkey in seen_local:
+                continue
+            seen_local.add(fkey)
+            sc, tk = _project_score(grp)
+            deduped.append((sc, tk, strat, grp))
+
+        deduped.sort(key=lambda item: (-item[0], item[1]))
+        return deduped
+
+    def _verify_candidate(
+        strat: Literal["max_fill", "top_up", "clean_cover", "compact_pack"],
+        chosen_units: list[_RecommendUnit],
+    ) -> tuple[float, RecommendedCompilation, set[str]] | None:
         added_ids = [s.id for u in chosen_units for s in u.seasons]
         merged_ids = list(dict.fromkeys([*selected_init, *added_ids]))
-        fkey = frozenset(merged_ids)
-        if fkey in seen_season_sets or not added_ids:
-            continue
-        seen_season_sets.add(fkey)
-
         trial_plan = compute_burn_plan(
             library=library,
             selected_season_ids=merged_ids,
             discs=discs,
             settings=settings,
+            excluded_episode_ids=excluded_list,
         )
         if trial_plan.overflow_bytes > 0:
-            continue
+            return None
 
         # Strictly reject any candidate that pushes any updated disc above 4 distinct anime franchises
-        exceeds_disc_cap = False
         for d_idx, d in enumerate(trial_plan.discs):
             prev_fids = base_disc_franchises[d_idx] if d_idx < len(base_disc_franchises) else set()
             cur_fids = set(d.distinct_franchises)
             if (cur_fids - prev_fids) and len(cur_fids) > MAX_RECOMMENDED_ANIME_PER_DISC:
-                exceeds_disc_cap = True
-                break
-        if exceeds_disc_cap:
-            continue
+                return None
 
         added_bytes = sum(u.size_bytes for u in chosen_units)
         if added_bytes <= 0:
-            continue
+            return None
 
         fill_pct = round((trial_plan.total_allocated_bytes / total_cap) * 100.0, 1) if total_cap > 0 else 0.0
         discs_used = sum(1 for d in trial_plan.discs if d.used_bytes > 0)
         max_f_on_disc = max((len(d.distinct_franchises) for d in trial_plan.discs), default=0)
         whole_bonus = sum(1 for u in chosen_units if u.is_whole_franchise)
 
-        # Build human-readable summary title
         fr_names = list(dict.fromkeys(u.franchise.primary_title for u in chosen_units))
         if selected_set:
             label = f"Top-Up Pack (+{len(fr_names)} {'title' if len(fr_names) == 1 else 'titles'} · {fill_pct}% full)"
@@ -976,8 +1132,9 @@ def recommend_content_for_discs(
         if any(not u.is_whole_franchise for u in chosen_units):
             notes.append("Includes partial-franchise season selection")
 
+        digest = hashlib.sha1(",".join(sorted(merged_ids)).encode("utf-8")).hexdigest()[:8]
         rec = RecommendedCompilation(
-            id=f"rec_{uuid.uuid4().hex[:8]}",
+            id=f"rec_{digest}",
             title=label,
             selected_season_ids=merged_ids,
             added_season_ids=added_ids,
@@ -991,32 +1148,85 @@ def recommend_content_for_discs(
             strategy=strat,
             notes=notes,
         )
-        # Prefer high fill, clean covers (<= 2 franchises/disc), and complete franchises
         rank_score = (
             fill_pct * 100.0
             + (150.0 if max_f_on_disc <= 2 else 0.0)
             + whole_bonus * 25.0
             - trial_plan.total_remaining_bytes / 1e9
         )
-        verified.append((rank_score, rec))
+        added_fids = {u.franchise.id for u in chosen_units}
+        return (rank_score, rec, added_fids)
 
-    verified.sort(key=lambda pair: pair[0], reverse=True)
-    # Keep diverse results by varying franchise sets & strategies
+    verified_pool: list[tuple[float, RecommendedCompilation, set[str]]] = []
+    seen_season_sets: set[frozenset[str]] = set()
+    seen_title_sigs: set[tuple[str, ...]] = set()
+    franchise_counts: dict[str, int] = {}
     out: list[RecommendedCompilation] = []
-    seen_titles: set[tuple[str, ...]] = set()
-    for _, rec in verified:
-        sig = tuple(sorted(rec.franchise_names))
-        if sig in seen_titles and len(verified) > limit:
-            continue
-        seen_titles.add(sig)
-        out.append(rec)
-        if len(out) >= limit:
+
+    target_total = offset + limit
+    need_refresh = True
+    wave_idx = 0
+
+    while len(out) < target_total:
+        last_refresh_evals = 0
+        if need_refresh:
+            active_units = [
+                u for u in units if franchise_counts.get(u.franchise.id, 0) < max_options_per_anime
+            ]
+            if active_units:
+                unseen = _generate_candidates(active_units)
+                verify_target = 45 if wave_idx == 0 else 25
+                max_evals = 70 if wave_idx == 0 else 45
+                verified_in_wave = 0
+                for _, _, strat, grp in unseen:
+                    added_ids = [s.id for u in grp for s in u.seasons]
+                    fkey = frozenset([*selected_init, *added_ids])
+                    if fkey in seen_season_sets:
+                        continue
+                    seen_season_sets.add(fkey)
+                    last_refresh_evals += 1
+                    res = _verify_candidate(strat, grp)
+                    if res is not None:
+                        verified_pool.append(res)
+                        verified_in_wave += 1
+                    if verified_in_wave >= verify_target or last_refresh_evals >= max_evals:
+                        break
+                verified_pool.sort(
+                    key=lambda item: (-item[0], tuple(sorted(item[1].selected_season_ids)))
+                )
+                wave_idx += 1
+            need_refresh = False
+
+        # Pick highest-ranked eligible compilation respecting max_options_per_anime
+        chosen_idx: int | None = None
+        fallback_idx: int | None = None
+        for idx, (_, rec, added_fids) in enumerate(verified_pool):
+            if not all(franchise_counts.get(fid, 0) < max_options_per_anime for fid in added_fids):
+                continue
+            sig = tuple(sorted(rec.franchise_names))
+            if sig not in seen_title_sigs:
+                chosen_idx = idx
+                break
+            if fallback_idx is None:
+                fallback_idx = idx
+
+        pick_idx = chosen_idx if chosen_idx is not None else fallback_idx
+        if pick_idx is None:
+            if last_refresh_evals > 0:
+                need_refresh = True
+                continue
             break
-    if len(out) < limit:
-        existing_ids = {r.id for r in out}
-        for _, rec in verified:
-            if rec.id not in existing_ids:
-                out.append(rec)
-                if len(out) >= limit:
-                    break
-    return out
+
+        _, picked_rec, picked_fids = verified_pool.pop(pick_idx)
+        out.append(picked_rec)
+        seen_title_sigs.add(tuple(sorted(picked_rec.franchise_names)))
+
+        hit_cap = False
+        for fid in picked_fids:
+            franchise_counts[fid] = franchise_counts.get(fid, 0) + 1
+            if franchise_counts[fid] >= max_options_per_anime:
+                hit_cap = True
+        if hit_cap:
+            need_refresh = True
+
+    return out[offset : offset + limit]

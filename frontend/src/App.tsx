@@ -15,6 +15,7 @@ import type {
   BurnPlan,
   ComboSuggestion,
   CoverConfig,
+  DiscSegment,
   LibraryIndex,
   MediaType,
   RecommendedCompilation,
@@ -22,6 +23,7 @@ import type {
 } from "./types";
 
 const THEME_STORAGE_KEY = "cdwriter_theme_v1";
+const RECOMMEND_PAGE_SIZE = 4;
 
 export default function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() => {
@@ -37,6 +39,7 @@ export default function App() {
   const [scanning, setScanning] = useState(false);
 
   const [selectedSeasonIds, setSelectedSeasonIds] = useState<Set<string>>(new Set());
+  const [excludedEpisodeIds, setExcludedEpisodeIds] = useState<Set<string>>(new Set());
   const [discs, setDiscs] = useState<MediaType[]>(["DVD"]);
   const [lockOrder, setLockOrder] = useState(false);
   const [sortedFranchiseIds, setSortedFranchiseIds] = useState<string[]>([]);
@@ -49,6 +52,8 @@ export default function App() {
   const [suggestions, setSuggestions] = useState<ComboSuggestion[]>([]);
   const [recommendations, setRecommendations] = useState<RecommendedCompilation[]>([]);
   const [recommending, setRecommending] = useState(false);
+  const [loadingMoreRecommendations, setLoadingMoreRecommendations] = useState(false);
+  const [hasMoreRecommendations, setHasMoreRecommendations] = useState(false);
   const [allowPartialRecommend, setAllowPartialRecommend] = useState(false);
   const [coversByDisc, setCoversByDisc] = useState<Record<number, CoverConfig>>({});
   const coversByDiscRef = useRef<Record<number, CoverConfig>>({});
@@ -100,10 +105,11 @@ export default function App() {
     void loadLibrary(false);
   }, [loadLibrary]);
 
-  // Recompute plan + cover defaults whenever selection, disc stack, or breaks change
+  // Recompute plan + cover defaults whenever selection, disc stack, exclusions, or breaks change
   const recomputePlan = useCallback(async () => {
     if (!library) return;
     const seasonIds = Array.from(selectedSeasonIds);
+    const excludedIds = Array.from(excludedEpisodeIds);
     const lockedIds = lockOrder ? sortedFranchiseIdsRef.current : [];
     const [nextPlan, nextSuggestions] = await Promise.all([
       api.computePlan({
@@ -112,8 +118,9 @@ export default function App() {
         lock_franchise_order: lockOrder,
         franchise_order_override: lockOrder && lockedIds.length > 0 ? lockedIds : null,
         forced_breaks: Array.from(forcedBreaks),
+        excluded_episode_ids: excludedIds,
       }),
-      api.suggestCombos(seasonIds),
+      api.suggestCombos(seasonIds, excludedIds),
     ]);
     setPlan(nextPlan);
     setSuggestions(nextSuggestions);
@@ -121,7 +128,7 @@ export default function App() {
     const active = nextPlan.discs.filter((d) => d.segments.length > 0);
     const entries = await Promise.all(
       active.map(async (d) => {
-        const sig = `${d.media_type}|${d.segments.map((s) => `${s.season_id}:${s.ep_start}-${s.ep_end}`).join(",")}`;
+        const sig = `${d.media_type}|${d.segments.map((s) => `${s.season_id}:${s.ep_start}-${s.ep_end}:${s.episodes.length}`).join(",")}`;
         const existingCover = coversByDiscRef.current[d.disc_index];
         const prevSig = lastDiscSigRef.current[d.disc_index];
         const freshCov = await api.getDefaultCover({ disc: d, plan_id: nextPlan.plan_id });
@@ -153,7 +160,7 @@ export default function App() {
     const nextCovers: Record<number, CoverConfig> = {};
     for (const [idx, cov] of entries) nextCovers[idx] = cov;
     setCoversByDisc(nextCovers);
-  }, [library, selectedSeasonIds, discs, lockOrder, lockedOrderSig, forcedBreaks]);
+  }, [library, selectedSeasonIds, excludedEpisodeIds, discs, lockOrder, lockedOrderSig, forcedBreaks]);
 
   useEffect(() => {
     void recomputePlan();
@@ -197,27 +204,73 @@ export default function App() {
     return () => clearInterval(timer);
   }, [runningJobIdsKey]);
 
+  const resetRecommendations = useCallback(() => {
+    setRecommendations([]);
+    setHasMoreRecommendations(false);
+  }, []);
+
+  const findSeasonById = useCallback(
+    (seasonId: string) => {
+      if (!library) return null;
+      for (const fr of library.franchises) {
+        const found = fr.seasons.find((s) => s.id === seasonId);
+        if (found) return found;
+      }
+      return null;
+    },
+    [library]
+  );
+
+  const purgeSeasonExclusions = useCallback(
+    (seasonIdsToPurge: string[]) => {
+      if (excludedEpisodeIds.size === 0 || seasonIdsToPurge.length === 0) return;
+      const purgeEpIds = new Set<string>();
+      for (const sid of seasonIdsToPurge) {
+        const season = findSeasonById(sid);
+        if (season) {
+          for (const ep of season.episodes) purgeEpIds.add(ep.id);
+        }
+      }
+      if (purgeEpIds.size === 0) return;
+      setExcludedEpisodeIds((prev) => {
+        const next = new Set(prev);
+        for (const eid of purgeEpIds) next.delete(eid);
+        return next;
+      });
+    },
+    [excludedEpisodeIds.size, findSeasonById]
+  );
+
   const handleToggleSeason = (seasonId: string) => {
+    const turningOff = selectedSeasonIds.has(seasonId);
     setSelectedSeasonIds((prev) => {
       const next = new Set(prev);
       if (next.has(seasonId)) next.delete(seasonId);
       else next.add(seasonId);
       return next;
     });
+    if (turningOff) {
+      purgeSeasonExclusions([seasonId]);
+    }
+    resetRecommendations();
   };
 
   const handleToggleFranchise = (fr: AnimeFranchise) => {
     const validIds = fr.seasons.filter((s) => !s.is_empty).map((s) => s.id);
     if (validIds.length === 0) return;
+    const allSelected = validIds.every((id) => selectedSeasonIds.has(id));
     setSelectedSeasonIds((prev) => {
       const next = new Set(prev);
-      const allSelected = validIds.every((id) => next.has(id));
       for (const id of validIds) {
         if (allSelected) next.delete(id);
         else next.add(id);
       }
       return next;
     });
+    if (allSelected) {
+      purgeSeasonExclusions(validIds);
+    }
+    resetRecommendations();
   };
 
   const handleSelectSuggestion = (targetType: "franchise" | "season", targetId: string) => {
@@ -236,26 +289,106 @@ export default function App() {
       }
       return next;
     });
+    resetRecommendations();
+  };
+
+  const excludeEpisodesFromSeason = useCallback(
+    (seasonId: string, episodeIdsToRemove: string[]) => {
+      if (episodeIdsToRemove.length === 0) return;
+      const season = findSeasonById(seasonId);
+      const allSeasonEpIds = season ? season.episodes.map((e) => e.id) : episodeIdsToRemove;
+
+      const nextExcluded = new Set(excludedEpisodeIds);
+      for (const eid of episodeIdsToRemove) nextExcluded.add(eid);
+
+      const remainingCount = allSeasonEpIds.filter((eid) => !nextExcluded.has(eid)).length;
+      if (remainingCount === 0) {
+        setSelectedSeasonIds((prev) => {
+          const next = new Set(prev);
+          next.delete(seasonId);
+          return next;
+        });
+        for (const eid of allSeasonEpIds) nextExcluded.delete(eid);
+        setForcedBreaks((prev) => {
+          if (!prev.has(seasonId)) return prev;
+          const next = new Set(prev);
+          next.delete(seasonId);
+          return next;
+        });
+      }
+      setExcludedEpisodeIds(nextExcluded);
+      resetRecommendations();
+    },
+    [excludedEpisodeIds, findSeasonById, resetRecommendations]
+  );
+
+  const handleRemoveSegment = (seg: DiscSegment) => {
+    excludeEpisodesFromSeason(
+      seg.season_id,
+      seg.episodes.map((e) => e.id)
+    );
+  };
+
+  const handleRemoveEpisode = (seasonId: string, episodeId: string) => {
+    excludeEpisodesFromSeason(seasonId, [episodeId]);
+  };
+
+  const handleRestoreSeasonEpisodes = (seasonId: string) => {
+    purgeSeasonExclusions([seasonId]);
+    resetRecommendations();
+  };
+
+  const handleRestoreAllExcludedEpisodes = () => {
+    setExcludedEpisodeIds(new Set());
+    resetRecommendations();
   };
 
   const handleRecommendContent = async (allowPartialOverride?: boolean) => {
     const partial = allowPartialOverride ?? allowPartialRecommend;
     setRecommending(true);
     try {
-      const recs = await api.recommendContent({
+      const fetched = await api.recommendContent({
         discs,
         selected_season_ids: Array.from(selectedSeasonIds),
         allow_partial_franchise_seasons: partial,
+        offset: 0,
+        limit: RECOMMEND_PAGE_SIZE + 1,
+        excluded_episode_ids: Array.from(excludedEpisodeIds),
       });
-      setRecommendations(recs);
+      setHasMoreRecommendations(fetched.length > RECOMMEND_PAGE_SIZE);
+      setRecommendations(fetched.slice(0, RECOMMEND_PAGE_SIZE));
     } finally {
       setRecommending(false);
     }
   };
 
+  const handleLoadMoreRecommendations = async () => {
+    if (recommending || loadingMoreRecommendations || !hasMoreRecommendations) return;
+    setLoadingMoreRecommendations(true);
+    try {
+      const fetched = await api.recommendContent({
+        discs,
+        selected_season_ids: Array.from(selectedSeasonIds),
+        allow_partial_franchise_seasons: allowPartialRecommend,
+        offset: recommendations.length,
+        limit: RECOMMEND_PAGE_SIZE + 1,
+        excluded_episode_ids: Array.from(excludedEpisodeIds),
+      });
+      const nextItems = fetched.slice(0, RECOMMEND_PAGE_SIZE);
+      setHasMoreRecommendations(fetched.length > RECOMMEND_PAGE_SIZE);
+      setRecommendations((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        return [...prev, ...nextItems.filter((r) => !seen.has(r.id))];
+      });
+    } finally {
+      setLoadingMoreRecommendations(false);
+    }
+  };
+
   const handleApplyRecommendation = (rec: RecommendedCompilation) => {
     setSelectedSeasonIds(new Set(rec.selected_season_ids));
-    setRecommendations([]);
+    setExcludedEpisodeIds(new Set());
+    resetRecommendations();
   };
 
   const handleToggleBreak = (seasonId: string) => {
@@ -349,6 +482,20 @@ export default function App() {
     const lib = await api.getLibrary();
     setLibrary(lib);
   };
+
+  const activeExcludedEpisodesCount = useMemo(() => {
+    if (!library || excludedEpisodeIds.size === 0 || selectedSeasonIds.size === 0) return 0;
+    let count = 0;
+    for (const fr of library.franchises) {
+      for (const s of fr.seasons) {
+        if (!selectedSeasonIds.has(s.id)) continue;
+        for (const ep of s.episodes) {
+          if (excludedEpisodeIds.has(ep.id)) count += 1;
+        }
+      }
+    }
+    return count;
+  }, [library, excludedEpisodeIds, selectedSeasonIds]);
 
   const fetchingFranchiseIds = useMemo(() => {
     const set = new Set<string>();
@@ -510,6 +657,7 @@ export default function App() {
         <LibrarySidebar
           library={library}
           selectedSeasonIds={selectedSeasonIds}
+          excludedEpisodeIds={excludedEpisodeIds}
           lastDiscRemainingBytes={plan?.last_disc_remaining_bytes ?? 0}
           fittingFranchiseIds={plan?.fitting_franchise_ids}
           fittingSeasonIds={plan?.fitting_season_ids}
@@ -517,9 +665,11 @@ export default function App() {
           artCacheBust={artCacheBust}
           onToggleSeason={handleToggleSeason}
           onToggleFranchise={handleToggleFranchise}
+          onRestoreSeasonEpisodes={handleRestoreSeasonEpisodes}
           onClearSelection={() => {
             setSelectedSeasonIds(new Set());
-            setRecommendations([]);
+            setExcludedEpisodeIds(new Set());
+            resetRecommendations();
           }}
           onOpenArtPicker={(fr, seasonId) => setArtPickerTarget({ franchise: fr, seasonId })}
           onSortedOrderChange={setSortedFranchiseIds}
@@ -561,7 +711,7 @@ export default function App() {
                 recommending={recommending}
                 onChangeDiscs={(next) => {
                   setDiscs(next);
-                  setRecommendations([]);
+                  resetRecommendations();
                 }}
                 onRecommendContent={() => void handleRecommendContent()}
               />
@@ -573,7 +723,10 @@ export default function App() {
                 forcedBreaks={forcedBreaks}
                 recommendations={recommendations}
                 recommending={recommending}
+                loadingMoreRecommendations={loadingMoreRecommendations}
+                hasMoreRecommendations={hasMoreRecommendations}
                 allowPartialRecommend={allowPartialRecommend}
+                excludedEpisodesCount={activeExcludedEpisodesCount}
                 onTogglePartialRecommend={(next) => {
                   setAllowPartialRecommend(next);
                   if (recommendations.length > 0) {
@@ -581,14 +734,21 @@ export default function App() {
                   }
                 }}
                 onRecommendContent={() => void handleRecommendContent()}
+                onLoadMoreRecommendations={() => void handleLoadMoreRecommendations()}
                 onApplyRecommendation={handleApplyRecommendation}
-                onDismissRecommendations={() => setRecommendations([])}
+                onDismissRecommendations={resetRecommendations}
                 onToggleLockOrder={() => setLockOrder((v) => !v)}
                 onToggleBreak={handleToggleBreak}
-                onAppendDisc={(t) => setDiscs((prev) => [...prev, t])}
+                onRemoveSegment={handleRemoveSegment}
+                onRemoveEpisode={handleRemoveEpisode}
+                onRestoreExcludedEpisodes={handleRestoreAllExcludedEpisodes}
+                onAppendDisc={(t) => {
+                  setDiscs((prev) => [...prev, t]);
+                  resetRecommendations();
+                }}
                 onRemoveDisc={(discIndex) => {
                   setDiscs((prev) => (prev.length > 1 ? prev.filter((_, i) => i !== discIndex - 1) : prev));
-                  setRecommendations([]);
+                  resetRecommendations();
                 }}
                 onSelectSuggestion={handleSelectSuggestion}
                 onOpenCoverForDisc={(discIdx) => {

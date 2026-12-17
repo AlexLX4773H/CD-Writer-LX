@@ -15,7 +15,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import type { BurnPlan, MediaType, RecommendedCompilation } from "../types";
+import type { BurnPlan, DiscSegment, MediaType, RecommendedCompilation } from "../types";
 import { formatBytes, formatEpNumber } from "../utils/format";
 
 interface DiscPlanViewProps {
@@ -26,13 +26,20 @@ interface DiscPlanViewProps {
   forcedBreaks: Set<string>;
   recommendations: RecommendedCompilation[];
   recommending: boolean;
+  loadingMoreRecommendations: boolean;
+  hasMoreRecommendations: boolean;
   allowPartialRecommend: boolean;
+  excludedEpisodesCount: number;
   onTogglePartialRecommend: (next: boolean) => void;
   onRecommendContent: () => void;
+  onLoadMoreRecommendations: () => void;
   onApplyRecommendation: (rec: RecommendedCompilation) => void;
   onDismissRecommendations: () => void;
   onToggleLockOrder: () => void;
   onToggleBreak: (id: string) => void;
+  onRemoveSegment: (seg: DiscSegment) => void;
+  onRemoveEpisode: (seasonId: string, episodeId: string) => void;
+  onRestoreExcludedEpisodes: () => void;
   onAppendDisc: (type: MediaType) => void;
   onRemoveDisc: (discIndex: number) => void;
   onSelectSuggestion: (targetType: "franchise" | "season", targetId: string) => void;
@@ -59,13 +66,20 @@ export function DiscPlanView({
   forcedBreaks,
   recommendations,
   recommending,
+  loadingMoreRecommendations,
+  hasMoreRecommendations,
   allowPartialRecommend,
+  excludedEpisodesCount,
   onTogglePartialRecommend,
   onRecommendContent,
+  onLoadMoreRecommendations,
   onApplyRecommendation,
   onDismissRecommendations,
   onToggleLockOrder,
   onToggleBreak,
+  onRemoveSegment,
+  onRemoveEpisode,
+  onRestoreExcludedEpisodes,
   onAppendDisc,
   onRemoveDisc,
   onSelectSuggestion,
@@ -82,13 +96,16 @@ export function DiscPlanView({
   const RecommendationsDeck = recommendations.length > 0 ? (
     <div className="rounded-lg border border-[var(--dvd-border)] bg-[var(--dvd-tint)] p-3.5 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Wand2 className="h-4 w-4 text-[var(--dvd-accent)]" />
           <span className="text-xs font-bold text-[var(--dvd-ink)]">
             Recommended Compilations for {comboTitle}
           </span>
           <span className="rounded border border-[var(--dvd-border)] bg-[var(--bg-card)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
             Max 4 anime per disc
+          </span>
+          <span className="rounded border border-[var(--dvd-border)] bg-[var(--bg-card)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)]">
+            Max 2 options per anime
           </span>
         </div>
 
@@ -154,6 +171,34 @@ export function DiscPlanView({
             </div>
           </div>
         ))}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--dvd-border)]">
+        <span className="text-[11px] text-[var(--ink-muted)] tabular-nums">
+          Showing {recommendations.length} {recommendations.length === 1 ? "option" : "options"}
+        </span>
+        {hasMoreRecommendations ? (
+          <button
+            type="button"
+            onClick={onLoadMoreRecommendations}
+            disabled={loadingMoreRecommendations || recommending}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--dvd-accent)] bg-[var(--dvd-accent)] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[var(--dvd-accent-hover)] disabled:opacity-50"
+          >
+            {loadingMoreRecommendations ? (
+              <>
+                <Loader2 className="h-3 w-3 animate-spin" /> Loading more...
+              </>
+            ) : (
+              <>
+                <Plus className="h-3 w-3" /> Load More Recommendations
+              </>
+            )}
+          </button>
+        ) : (
+          <span className="text-[11px] text-[var(--ink-muted)]">
+            All matching recommendations shown
+          </span>
+        )}
       </div>
     </div>
   ) : null;
@@ -256,6 +301,21 @@ export function DiscPlanView({
           {lockOrder ? "Order Locked" : "Auto-Optimize Order"}
         </button>
       </div>
+
+      {excludedEpisodesCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs">
+          <span className="text-[var(--ink-secondary)] tabular-nums">
+            {excludedEpisodesCount} {excludedEpisodesCount === 1 ? "episode" : "episodes"} removed from active plan
+          </span>
+          <button
+            type="button"
+            onClick={onRestoreExcludedEpisodes}
+            className="inline-flex items-center gap-1 rounded border border-[var(--bd-border)] bg-[var(--bd-tint)] px-2 py-0.5 text-[11px] font-semibold text-[var(--bd-ink)] hover:brightness-95"
+          >
+            Restore all
+          </button>
+        </div>
+      )}
 
       {/* Per-Disc Cards */}
       {plan.discs.map((disc) => (
@@ -374,6 +434,20 @@ export function DiscPlanView({
                         <span className="text-xs text-[var(--ink-secondary)] font-semibold">
                           {seg.episodes.length} eps · {formatBytes(seg.segment_size_bytes)}
                         </span>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveSegment(seg)}
+                          title={
+                            seg.is_partial_season
+                              ? `Remove ${seg.season_folder_name} (Ep ${formatEpNumber(seg.ep_start)}–${formatEpNumber(seg.ep_end)}) from plan`
+                              : `Remove ${seg.season_folder_name} from plan`
+                          }
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] border border-red-600/35 bg-red-600/10 font-medium hover:bg-red-600 hover:text-white transition-colors"
+                          style={{ color: "var(--err-ink)" }}
+                        >
+                          <Trash2 className="h-2.5 w-2.5" />
+                          Remove
+                        </button>
                       </div>
                     </div>
 
@@ -390,9 +464,19 @@ export function DiscPlanView({
                               </span>
                               {ep.filename}
                             </span>
-                            <span className="text-[var(--ink-muted)] shrink-0">
-                              {formatBytes(ep.size_bytes)}
-                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span className="text-[var(--ink-muted)]">
+                                {formatBytes(ep.size_bytes)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onRemoveEpisode(seg.season_id, ep.id)}
+                                title={`Remove episode #${formatEpNumber(ep.episode_number)} from plan`}
+                                className="rounded p-0.5 text-[var(--ink-muted)] hover:bg-red-600 hover:text-white transition-colors"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>
