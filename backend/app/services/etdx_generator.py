@@ -8,7 +8,7 @@ import string
 import zipfile
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from app.db.store import AppSettings
 from app.models.cover import ColorPair, CoverConfig, PhotoLayer, PrintMediaPreset, TextLayer
@@ -97,7 +97,10 @@ def _image_dims(path: str | None, fallback: tuple[int, int]) -> list[int]:
     if path and Path(path).is_file():
         try:
             with Image.open(path) as img:
-                return [int(img.width), int(img.height)]
+                w, h = int(img.width), int(img.height)
+                if img.getexif().get(274) in (5, 6, 7, 8):
+                    return [h, w]
+                return [w, h]
         except Exception:
             pass
     return [fallback[0], fallback[1]]
@@ -146,7 +149,7 @@ def _make_placeholder_poster_bytes(title: str, size: tuple[int, int] = (1000, 14
         shade = int(18 + (y / h) * 24)
         draw.line([(0, y), (w, y)], fill=(shade, shade + 6, shade + 18))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=88)
+    img.save(buf, format="JPEG", quality=88, dpi=(96, 96))
     return buf.getvalue()
 
 
@@ -165,7 +168,7 @@ def _make_collage_bytes(bg_paths: list[str | None], out_size: int = 1701) -> byt
         if p and Path(p).is_file():
             try:
                 with Image.open(p) as src:
-                    rgb = src.convert("RGB")
+                    rgb = ImageOps.exif_transpose(src).convert("RGB")
                     scale = max(cell_w / rgb.width, cell_h / rgb.height)
                     nw, nh = max(1, int(rgb.width * scale)), max(1, int(rgb.height * scale))
                     resized = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
@@ -606,6 +609,52 @@ def _safe_etdx_asset_filename(filename: str, ext: str, fallback_stem: str) -> st
     return f"{stem[:64]}{ext}"
 
 
+def _has_clean_96_dpi(src_img: Image.Image) -> bool:
+    """Return True if the image declares ~96 DPI with no conflicting EXIF/Photoshop/XMP tags."""
+    dpi = src_img.info.get("dpi")
+    if not (isinstance(dpi, tuple) and len(dpi) == 2):
+        return False
+    if abs(float(dpi[0]) - 96.0) > 0.5 or abs(float(dpi[1]) - 96.0) > 0.5:
+        return False
+    if src_img.info.get("photoshop") or src_img.info.get("xmp"):
+        return False
+    exif = src_img.getexif()
+    if exif:
+        if exif.get(274) not in (None, 1):
+            return False
+        for tag in (282, 283):
+            val = exif.get(tag)
+            if val is not None and abs(float(val) - 96.0) > 0.5:
+                return False
+        if exif.get(296) not in (None, 2):
+            return False
+    return True
+
+
+def _to_rgb_for_jpeg(img: Image.Image) -> Image.Image:
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (18, 22, 30))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return img.convert("RGB")
+
+
+def _save_normalized_jpeg(img: Image.Image, icc_profile: bytes | None) -> bytes:
+    """Encode a clean baseline RGB JPEG at 96 DPI (JFIF APP0) without EXIF/APP13 resolution tags."""
+    buf = io.BytesIO()
+    save_kwargs: dict[str, object] = {
+        "format": "JPEG",
+        "quality": 95,
+        "subsampling": 0,
+        "dpi": (96, 96),
+    }
+    if icc_profile:
+        save_kwargs["icc_profile"] = icc_profile
+    _to_rgb_for_jpeg(img).save(buf, **save_kwargs)
+    return buf.getvalue()
+
+
 def _normalize_etdx_image_asset(
     raw_bytes: bytes,
     filename: str,
@@ -615,53 +664,62 @@ def _normalize_etdx_image_asset(
     eff_scale_x: float,
     eff_scale_y: float,
     resize_stretch: bool,
+    require_96_dpi: bool = False,
 ) -> tuple[bytes, str, int, int, float] | None:
     """
     Validate and normalize an embedded ETDX image asset via PIL so `originalsize`,
-    `crop.rect`, and file format strictly match what Epson Photo+ expects.
-    Preserves baseline RGB JPEG and RGBA PNG bytes untouched when no conversion is needed.
+    `crop.rect`, orientation, DPI (for framed images), and file format strictly match
+    what Epson Photo+ expects. Preserves clean baseline RGB JPEG and RGBA PNG bytes
+    untouched when no conversion is needed.
     """
     try:
         with Image.open(io.BytesIO(raw_bytes)) as src_img:
-            actual_w = max(1, int(src_img.width))
-            actual_h = max(1, int(src_img.height))
+            orient = src_img.getexif().get(274)
+            working = ImageOps.exif_transpose(src_img) if orient not in (None, 1) else src_img
+            actual_w = max(1, int(working.width))
+            actual_h = max(1, int(working.height))
             if orig_w > 0 and orig_h > 0 and (actual_w != orig_w or actual_h != orig_h):
                 eff_scale_x = eff_scale_x * (orig_w / actual_w)
                 eff_scale_y = eff_scale_y * (orig_h / actual_h)
 
+            icc_profile = src_img.info.get("icc_profile")
             fallback_stem = "background" if is_bg else "logo"
             if resize_stretch:
                 target_w = max(1, int(round(actual_w * eff_scale_x)))
                 target_h = max(1, int(round(actual_h * eff_scale_y)))
-                use_png = (not is_bg) or src_img.mode in ("RGBA", "LA", "P")
-                converted = src_img.convert("RGBA" if use_png else "RGB")
-                resized = converted.resize((target_w, target_h), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                if use_png:
-                    resized.save(buf, format="PNG")
-                    out_name = _safe_etdx_asset_filename(filename, ".png", fallback_stem)
-                else:
-                    resized.save(buf, format="JPEG", quality=95, subsampling=0)
+                if is_bg:
+                    resized = _to_rgb_for_jpeg(working).resize(
+                        (target_w, target_h), Image.Resampling.LANCZOS
+                    )
                     out_name = _safe_etdx_asset_filename(filename, ".jpg", fallback_stem)
+                    return (_save_normalized_jpeg(resized, icc_profile), out_name, target_w, target_h, 1.0)
+                resized = working.convert("RGBA").resize(
+                    (target_w, target_h), Image.Resampling.LANCZOS
+                )
+                buf = io.BytesIO()
+                resized.save(buf, format="PNG", dpi=(96, 96))
+                out_name = _safe_etdx_asset_filename(filename, ".png", fallback_stem)
                 return (buf.getvalue(), out_name, target_w, target_h, 1.0)
 
+            clean_96 = (not require_96_dpi) or _has_clean_96_dpi(src_img)
             if is_bg:
                 out_name = _safe_etdx_asset_filename(filename, ".jpg", fallback_stem)
+                is_progressive = bool(src_img.info.get("progressive") or src_img.info.get("progression"))
                 if (
                     src_img.format == "JPEG"
                     and src_img.mode == "RGB"
-                    and not src_img.info.get("progressive")
+                    and not is_progressive
+                    and orient in (None, 1)
+                    and clean_96
                 ):
                     return (raw_bytes, out_name, actual_w, actual_h, eff_scale_x)
-                buf = io.BytesIO()
-                src_img.convert("RGB").save(buf, format="JPEG", quality=95, subsampling=0)
-                return (buf.getvalue(), out_name, actual_w, actual_h, eff_scale_x)
+                return (_save_normalized_jpeg(working, icc_profile), out_name, actual_w, actual_h, eff_scale_x)
 
             out_name = _safe_etdx_asset_filename(filename, ".png", fallback_stem)
-            if src_img.format == "PNG" and src_img.mode == "RGBA":
+            if src_img.format == "PNG" and src_img.mode == "RGBA" and orient in (None, 1) and clean_96:
                 return (raw_bytes, out_name, actual_w, actual_h, eff_scale_x)
             buf = io.BytesIO()
-            src_img.convert("RGBA").save(buf, format="PNG")
+            working.convert("RGBA").save(buf, format="PNG", dpi=(96, 96))
             return (buf.getvalue(), out_name, actual_w, actual_h, eff_scale_x)
     except Exception:
         return None
@@ -710,6 +768,7 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
         eff_scale_y = float(photo.scale_y) if photo.scale_y is not None else eff_scale_x
         resize_stretch = photo.scale_y is not None and abs(eff_scale_y - eff_scale_x) > 1e-4
         is_bg = photo.role == "background"
+        use_frame = epson_tpl_id == "DL_007" and photo.frame_index in (1, 2)
 
         normalized = _normalize_etdx_image_asset(
             raw_bytes=raw_bytes,
@@ -720,6 +779,7 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
             eff_scale_x=eff_scale_x,
             eff_scale_y=eff_scale_y,
             resize_stretch=resize_stretch,
+            require_96_dpi=use_frame,
         )
         if normalized is None and is_bg:
             fallback_bytes = _make_placeholder_poster_bytes(photo.franchise_id)
@@ -732,6 +792,7 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
                 eff_scale_x=eff_scale_x,
                 eff_scale_y=eff_scale_y,
                 resize_stretch=resize_stretch,
+                require_96_dpi=use_frame,
             )
         if normalized is None:
             continue
@@ -741,7 +802,6 @@ def generate_etdx_bytes(cover: CoverConfig) -> bytes:
         zip_asset_path = f"{page_id}/{asset_id}/{filename}"
         embedded_assets.append((zip_asset_path, raw_bytes))
 
-        use_frame = epson_tpl_id == "DL_007" and photo.frame_index in (1, 2)
         entry: dict = {
             "imagepath": f"{asset_id}\\{filename}",
             "originalsize": [out_w, out_h],
@@ -937,7 +997,8 @@ def render_disc_print_png(cover: CoverConfig) -> bytes:
             layer_src = Image.open(io.BytesIO(_make_collage_bytes(paths, out_size=size))).convert("RGBA")
         elif photo.image_path and Path(photo.image_path).is_file():
             try:
-                layer_src = Image.open(photo.image_path).convert("RGBA")
+                with Image.open(photo.image_path) as raw_img:
+                    layer_src = ImageOps.exif_transpose(raw_img).convert("RGBA")
             except Exception:
                 layer_src = None
         elif photo.role == "background":

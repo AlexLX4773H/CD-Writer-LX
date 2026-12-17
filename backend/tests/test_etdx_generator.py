@@ -576,3 +576,192 @@ def test_build_etdx_filename_shortens_long_titles_with_initials(tmp_path: Path):
     assert build_etdx_filename(disc, total_discs=1, library=lib) == "LUBTCNS + PWP + AOTS [Disc 1 of 1].etdx"
     custom_disc = disc.model_copy(update={"custom_disc_name": "Isekai Trio Cover"})
     assert build_etdx_filename(custom_disc, total_discs=1, library=lib) == "Isekai Trio Cover.etdx"
+
+
+def test_etdx_dl007_normalizes_framed_background_dpi_to_96_and_logo_scale_is_independent(tmp_path: Path):
+    from PIL import ImageCms
+    from app.models.cover import CoverConfig
+
+    art_dir = tmp_path / "art_dpi"
+    art_dir.mkdir(parents=True)
+
+    bg_300 = art_dir / "poster_300.jpg"
+    bg_72 = art_dir / "poster_72.jpg"
+    logo_300 = art_dir / "logo_300.png"
+
+    srgb_icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    img_300 = Image.new("RGB", (1000, 1426), (40, 160, 80))
+    exif_300 = img_300.getexif()
+    exif_300[274] = 1
+    exif_300[282] = 300.0
+    exif_300[283] = 300.0
+    exif_300[296] = 2
+    img_300.save(bg_300, format="JPEG", quality=95, dpi=(300, 300), exif=exif_300.tobytes(), icc_profile=srgb_icc)
+
+    img_72 = Image.new("RGB", (1000, 1426), (60, 90, 180))
+    exif_72 = img_72.getexif()
+    exif_72[282] = 72.0
+    exif_72[283] = 72.0
+    exif_72[296] = 2
+    img_72.save(bg_72, format="JPEG", quality=95, dpi=(72, 72), exif=exif_72.tobytes())
+
+    Image.new("RGBA", (800, 310), (220, 40, 120, 255)).save(logo_300, format="PNG", dpi=(300, 300))
+    raw_logo_bytes = logo_300.read_bytes()
+
+    cover = CoverConfig(
+        disc_index=1,
+        template_id="DL_007",
+        inner_diameter_mm=20.0,
+        outer_diameter_mm=118.0,
+        featured_franchise_ids=["f1", "f2"],
+        photos=[
+            PhotoLayer(
+                slot_id="bg_left",
+                role="background",
+                side="left",
+                franchise_id="f1",
+                image_path=str(bg_300),
+                filename="poster_300.jpg",
+                originalsize=[1000, 1426],
+                center=[-410.0, 0.0],
+                scale=1.172966,
+                zindex=100,
+                frame_index=1,
+            ),
+            PhotoLayer(
+                slot_id="bg_right",
+                role="background",
+                side="right",
+                franchise_id="f2",
+                image_path=str(bg_72),
+                filename="poster_72.jpg",
+                originalsize=[1000, 1426],
+                center=[435.0, 0.0],
+                scale=1.172966,
+                zindex=100,
+                frame_index=2,
+            ),
+            PhotoLayer(
+                slot_id="logo_right",
+                role="logo",
+                side="right",
+                franchise_id="f2",
+                image_path=str(logo_300),
+                filename="logo_300.png",
+                originalsize=[800, 310],
+                center=[300.0, -560.0],
+                scale=0.64,
+                zindex=1001,
+            ),
+        ],
+    )
+
+    raw_etdx = generate_etdx_bytes(cover)
+    with zipfile.ZipFile(io.BytesIO(raw_etdx)) as zf:
+        page_id = json.loads(zf.read("page.json").decode("utf-8"))[0]
+        info = json.loads(zf.read(f"{page_id}/_info.json").decode("utf-8"))
+        photos = info["editedPaperSize"]["photos"]
+        assert len(photos) == 3
+
+        for idx in (0, 1):
+            entry = photos[idx]
+            assert entry["originalsize"] == [1000, 1426]
+            assert abs(entry["scale"] - 1.172966) < 1e-6
+            assert entry["frameIndex"] == idx + 1
+            assert entry["crop"] == {}
+            embedded = zf.read(f"{page_id}/{entry['imagepath'].replace(chr(92), '/')}")
+            with Image.open(io.BytesIO(embedded)) as img:
+                assert img.format == "JPEG"
+                assert img.mode == "RGB"
+                assert img.size == (1000, 1426)
+                assert img.info.get("dpi") == (96, 96)
+                assert img.info.get("jfif_density") == (96, 96)
+                assert img.info.get("jfif_unit") == 1
+                assert not dict(img.getexif())
+                if idx == 0:
+                    assert img.info.get("icc_profile") == srgb_icc
+
+        # Unframed 300 DPI logo keeps modified scale and untouched raw PNG bytes
+        logo_entry = photos[2]
+        assert abs(logo_entry["scale"] - 0.64) < 1e-6
+        assert zf.read(f"{page_id}/{logo_entry['imagepath'].replace(chr(92), '/')}") == raw_logo_bytes
+
+
+def test_etdx_dl007_preserves_clean_96dpi_bytes_and_fixes_exif_orientation(tmp_path: Path):
+    from app.models.cover import CoverConfig
+    from app.services.etdx_generator import _image_dims
+
+    art_dir = tmp_path / "art_clean_orient"
+    art_dir.mkdir(parents=True)
+
+    clean_96 = art_dir / "clean_96.jpg"
+    Image.new("RGB", (1000, 1426), (30, 80, 130)).save(
+        clean_96, format="JPEG", quality=95, subsampling=0, dpi=(96, 96)
+    )
+    clean_96_bytes = clean_96.read_bytes()
+
+    # 1426x1000 raw pixels tagged with EXIF Orientation 6 (90° CW -> display 1000x1426)
+    rotated = art_dir / "rotated.jpg"
+    rot_img = Image.new("RGB", (1426, 1000), (190, 70, 50))
+    rot_exif = rot_img.getexif()
+    rot_exif[274] = 6
+    rot_exif[282] = 300.0
+    rot_exif[283] = 300.0
+    rot_exif[296] = 2
+    rot_img.save(rotated, format="JPEG", quality=95, dpi=(300, 300), exif=rot_exif.tobytes())
+
+    assert _image_dims(str(rotated), (1000, 1426)) == [1000, 1426]
+
+    cover = CoverConfig(
+        disc_index=1,
+        template_id="DL_007",
+        inner_diameter_mm=20.0,
+        outer_diameter_mm=118.0,
+        featured_franchise_ids=["f1", "f2"],
+        photos=[
+            PhotoLayer(
+                slot_id="bg_left",
+                role="background",
+                side="left",
+                franchise_id="f1",
+                image_path=str(clean_96),
+                filename="clean_96.jpg",
+                originalsize=[1000, 1426],
+                center=[-410.0, 0.0],
+                scale=1.172966,
+                zindex=100,
+                frame_index=1,
+            ),
+            PhotoLayer(
+                slot_id="bg_right",
+                role="background",
+                side="right",
+                franchise_id="f2",
+                image_path=str(rotated),
+                filename="rotated.jpg",
+                originalsize=[1000, 1426],
+                center=[435.0, 0.0],
+                scale=1.172966,
+                zindex=100,
+                frame_index=2,
+            ),
+        ],
+    )
+
+    raw_etdx = generate_etdx_bytes(cover)
+    with zipfile.ZipFile(io.BytesIO(raw_etdx)) as zf:
+        page_id = json.loads(zf.read("page.json").decode("utf-8"))[0]
+        info = json.loads(zf.read(f"{page_id}/_info.json").decode("utf-8"))
+        photos = info["editedPaperSize"]["photos"]
+        assert zf.read(f"{page_id}/{photos[0]['imagepath'].replace(chr(92), '/')}") == clean_96_bytes
+        rot_entry = photos[1]
+        assert rot_entry["originalsize"] == [1000, 1426]
+        assert abs(rot_entry["scale"] - 1.172966) < 1e-6
+        embedded_rot = zf.read(f"{page_id}/{rot_entry['imagepath'].replace(chr(92), '/')}")
+        with Image.open(io.BytesIO(embedded_rot)) as img:
+            assert img.size == (1000, 1426)
+            assert img.info.get("dpi") == (96, 96)
+            assert not dict(img.getexif())
+
+    png_bytes = render_disc_print_png(cover)
+    assert png_bytes.startswith(b"\x89PNG")
