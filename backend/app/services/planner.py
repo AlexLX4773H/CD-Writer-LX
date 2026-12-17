@@ -17,6 +17,7 @@ from app.models.planner import (
     RecommendedCompilation,
     UnselectedSuggestion,
 )
+from app.services.disc_naming import build_disc_stem
 from app.services.path_shortener import find_long_path_issues_for_discs
 
 MAX_RECOMMENDED_ANIME_PER_DISC = 4
@@ -441,11 +442,15 @@ def compute_burn_plan(
 
         segments: list[DiscSegment] = []
         distinct_fids: list[str] = []
+        distinct_primary_titles: list[str] = []
         segs_by_fid: dict[str, list[DiscSegment]] = {}
 
         for b in disc_builders[idx]:
             if b.franchise.id not in distinct_fids:
                 distinct_fids.append(b.franchise.id)
+                distinct_primary_titles.append(
+                    b.franchise.primary_title or b.franchise.display_name
+                )
             total_season_eps = len(season_lookup[b.season.id].episodes)
             is_partial = len(b.episodes) < total_season_eps
             seg = DiscSegment(
@@ -474,6 +479,19 @@ def compute_burn_plan(
             fid: _format_label_for_franchise_segments(segs)
             for fid, segs in segs_by_fid.items()
         }
+        single_label = ""
+        if len(distinct_fids) == 1:
+            single_label = suggested_labels.get(distinct_fids[0]) or ""
+        proposed_disc_name = (
+            build_disc_stem(
+                titles=distinct_primary_titles,
+                disc_index=idx + 1,
+                total_discs=len(capacities),
+                single_label_suffix=single_label,
+            )
+            if segments
+            else f"Disc {idx + 1}"
+        )
 
         planned_discs.append(
             PlannedDisc(
@@ -487,6 +505,7 @@ def compute_burn_plan(
                 distinct_franchises=distinct_fids,
                 suggested_label_text=suggested_labels,
                 has_uncensored=any(seg.is_uncensored for seg in segments),
+                proposed_disc_name=proposed_disc_name,
             )
         )
 

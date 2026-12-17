@@ -355,3 +355,24 @@ def test_compute_burn_plan_and_combos_with_excluded_episodes():
     assert verified.overflow_bytes == 0
     allocated_ep_ids = {ep.id for d in verified.discs for s in d.segments for ep in s.episodes}
     assert set(disc2_ep_ids).isdisjoint(allocated_ep_ids)
+
+
+def test_compute_burn_plan_populates_proposed_disc_names():
+    settings = AppSettings()
+    f1 = _make_franchise(
+        "f1",
+        "From Overshadowed to Overpowered Second Reincarnation of a Talentless Sage",
+        [(1, 4, 800_000_000)],
+    )
+    f2 = _make_franchise(
+        "f2",
+        "Problem Children Are Coming from Another World, Aren't They",
+        [(1, 5, 500_000_000)],
+    )
+    lib = LibraryIndex(scanned_at="2026-01-01T00:00:00Z", container_root="/media/anime", franchises=[f1, f2])
+
+    plan = compute_burn_plan(lib, ["f1_s1", "f2_s1"], ["DVD", "DVD", "DVD"], settings)
+    assert plan.discs[0].proposed_disc_name == "FOTOSROATS + PCACFAWAT [Disc 1 of 3]"
+    assert plan.discs[1].proposed_disc_name.startswith("PCACFAWAT [Disc 2 of 3]")
+    assert plan.discs[2].segments == []
+    assert plan.discs[2].proposed_disc_name == "Disc 3"

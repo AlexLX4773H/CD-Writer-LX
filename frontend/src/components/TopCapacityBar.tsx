@@ -1,6 +1,6 @@
 import { Disc3, Download, ImagePlus, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import type { BulkFetchStatus, BurnPlan, LibraryIndex, MediaType } from "../types";
-import { formatBytes } from "../utils/format";
+import { formatBytes, getDiscDisplayName } from "../utils/format";
 
 interface TopCapacityBarProps {
   library: LibraryIndex | null;
@@ -203,15 +203,18 @@ export function TopCapacityBar({
                 className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-1.5"
               >
                 <div className="flex items-center justify-between text-[11px] mb-1 gap-2">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
+                  <span
+                    className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink-primary)] min-w-0"
+                    title={getDiscDisplayName(disc)}
+                  >
                     <span
-                      className={`inline-block rounded border px-1.5 py-0 text-[10px] font-bold leading-4 ${DISC_CHIP_CLASS[disc.media_type]}`}
+                      className={`shrink-0 inline-block rounded border px-1.5 py-0 text-[10px] font-bold leading-4 ${DISC_CHIP_CLASS[disc.media_type]}`}
                     >
                       {disc.media_type}
                     </span>
-                    Disc {disc.disc_index}
+                    <span className="truncate">{getDiscDisplayName(disc)}</span>
                   </span>
-                  <span className="text-[var(--ink-secondary)]">
+                  <span className="shrink-0 text-[var(--ink-secondary)]">
                     {formatBytes(disc.used_bytes)} / {formatBytes(disc.usable_capacity_bytes)} ({disc.fill_percent}%)
                   </span>
                 </div>

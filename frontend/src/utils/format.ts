@@ -41,3 +41,26 @@ export function rgbaToCss(rgba: number[]): string {
 export function formatEpNumber(ep: number): string {
   return Number.isInteger(ep) ? String(ep) : String(ep);
 }
+
+export function getDiscDisplayName(disc: {
+  disc_index: number;
+  proposed_disc_name?: string;
+  custom_disc_name?: string | null;
+}): string {
+  const custom = disc.custom_disc_name?.trim();
+  if (custom) return custom;
+  const proposed = disc.proposed_disc_name?.trim();
+  if (proposed) return proposed;
+  return `Disc ${disc.disc_index}`;
+}
+
+export function getDiscInputValue(disc: {
+  disc_index: number;
+  proposed_disc_name?: string;
+  custom_disc_name?: string | null;
+}): string {
+  if (disc.custom_disc_name !== undefined && disc.custom_disc_name !== null) {
+    return disc.custom_disc_name;
+  }
+  return disc.proposed_disc_name?.trim() || `Disc ${disc.disc_index}`;
+}

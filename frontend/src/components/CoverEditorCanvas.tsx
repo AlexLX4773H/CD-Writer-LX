@@ -24,7 +24,8 @@ import type {
   PrintMediaPreset,
   TextLayer,
 } from "../types";
-import { hexToRgba, rgbaToCss, rgbaToHex } from "../utils/format";
+import { getDiscDisplayName, hexToRgba, rgbaToCss, rgbaToHex } from "../utils/format";
+import { DiscNameInput } from "./DiscNameInput";
 import {
   EPSON_SIZE,
   PX_PER_MM,
@@ -49,6 +50,7 @@ interface CoverEditorCanvasProps {
   onResetCover: (discIndex: number) => Promise<void>;
   onOpenArtPicker: (franchise: AnimeFranchise, seasonId?: string) => void;
   onArtUploaded: (franchiseId?: string) => void;
+  onRenameDisc?: (discIndex: number, nextName: string | null) => void;
 }
 
 const CANVAS_PX = 760;
@@ -127,6 +129,7 @@ export function CoverEditorCanvas({
   onResetCover,
   onOpenArtPicker,
   onArtUploaded,
+  onRenameDisc,
 }: CoverEditorCanvasProps) {
   const activeDiscs = useMemo(
     () => (plan?.discs ?? []).filter((d) => d.segments.length > 0),
@@ -893,24 +896,34 @@ export function CoverEditorCanvas({
     <div className="space-y-3">
       {/* Disc Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           {activeDiscs.map((d) => {
             const active = currentDisc.disc_index === d.disc_index;
+            const discTitle = getDiscDisplayName(d);
             return (
               <button
                 key={d.disc_index}
                 type="button"
                 onClick={() => onSelectDiscIdx(d.disc_index)}
-                className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
+                title={`${discTitle} (${d.media_type})`}
+                className={`inline-flex items-center gap-1.5 max-w-[280px] rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
                   active
                     ? DISC_TAB_ACCENT[d.media_type]
                     : "bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
                 }`}
               >
-                Disc {d.disc_index} ({d.media_type})
+                <span className="truncate">{discTitle}</span>
+                <span className="shrink-0 opacity-75 text-[10px]">({d.media_type})</span>
               </button>
             );
           })}
+          {onRenameDisc && (
+            <DiscNameInput
+              disc={currentDisc}
+              onRenameDisc={onRenameDisc}
+              className="min-w-[190px] w-64"
+            />
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

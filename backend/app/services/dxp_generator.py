@@ -66,6 +66,9 @@ def _disc_titles_in_order(disc: PlannedDisc) -> list[str]:
 
 def build_dxp_volume_label(disc: PlannedDisc, total_discs: int) -> str:
     """Build a <=32-char CDBurnerXP compilation/volume label keeping all disc anime where possible."""
+    custom = (disc.custom_disc_name or "").strip()
+    if custom:
+        return sanitize_windows_filename(custom, max_len=DISC_VOLUME_LABEL_LIMIT)
     titles = _disc_titles_in_order(disc)
     single_label = ""
     if len(titles) == 1 and disc.distinct_franchises:
@@ -86,17 +89,23 @@ def build_dxp_filename(
     disc_label_override: str | None = None,
     max_filename_len: int | None = None,
 ) -> str:
-    if disc_label_override:
+    effective_override = disc_label_override or (
+        disc.custom_disc_name.strip() if disc.custom_disc_name and disc.custom_disc_name.strip() else None
+    )
+    if effective_override:
         stem_budget = (
             DEFAULT_DISC_FILENAME_STEM_LIMIT
             if max_filename_len is None
             else max(1, max_filename_len - len(_DXP_EXT))
         )
-        return sanitize_windows_filename(disc_label_override, max_len=stem_budget) + _DXP_EXT
+        return sanitize_windows_filename(effective_override, max_len=stem_budget) + _DXP_EXT
 
     stem_budget = DEFAULT_DISC_FILENAME_STEM_LIMIT
     if max_filename_len is not None:
         stem_budget = min(stem_budget, max(1, max_filename_len - len(_DXP_EXT)))
+
+    if disc.proposed_disc_name and disc.segments and len(disc.proposed_disc_name) <= stem_budget:
+        return sanitize_windows_filename(disc.proposed_disc_name, max_len=stem_budget) + _DXP_EXT
 
     titles = _disc_titles_in_order(disc)
     single_label = ""

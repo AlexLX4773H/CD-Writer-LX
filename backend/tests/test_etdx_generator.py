@@ -574,3 +574,5 @@ def test_build_etdx_filename_shortens_long_titles_with_initials(tmp_path: Path):
         suggested_label_text={"f1": None, "f2": None, "f3": None},
     )
     assert build_etdx_filename(disc, total_discs=1, library=lib) == "LUBTCNS + PWP + AOTS [Disc 1 of 1].etdx"
+    custom_disc = disc.model_copy(update={"custom_disc_name": "Isekai Trio Cover"})
+    assert build_etdx_filename(custom_disc, total_discs=1, library=lib) == "Isekai Trio Cover.etdx"

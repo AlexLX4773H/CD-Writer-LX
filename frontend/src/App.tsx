@@ -68,6 +68,9 @@ export default function App() {
   const lastDiscSigRef = useRef<Record<number, string>>({});
   const refreshedArtFranchisesRef = useRef<Set<string>>(new Set());
   const jobFranchisesRef = useRef<Record<string, Set<string>>>({});
+  const [customDiscNames, setCustomDiscNames] = useState<Record<number, string>>({});
+  const customDiscNamesRef = useRef<Record<number, string>>({});
+  customDiscNamesRef.current = customDiscNames;
 
   const [activeTab, setActiveTab] = useState<"plan" | "cover">("plan");
   const [selectedCoverDiscIdx, setSelectedCoverDiscIdx] = useState<number>(1);
@@ -142,10 +145,16 @@ export default function App() {
         }),
         api.suggestCombos(seasonIds, excludedIds),
       ]);
-      setPlan(nextPlan);
+      const mergedDiscs = nextPlan.discs.map((d) => {
+        if (d.segments.length === 0) return { ...d, custom_disc_name: null };
+        const override = customDiscNamesRef.current[d.disc_index];
+        return override !== undefined ? { ...d, custom_disc_name: override } : d;
+      });
+      const nextPlanWithNames: BurnPlan = { ...nextPlan, discs: mergedDiscs };
+      setPlan(nextPlanWithNames);
       setSuggestions(nextSuggestions);
 
-      const active = nextPlan.discs.filter((d) => d.segments.length > 0);
+      const active = nextPlanWithNames.discs.filter((d) => d.segments.length > 0);
       const entries = await Promise.all(
         active.map(async (d) => {
           const sig = `${d.media_type}|${d.segments.map((s) => `${s.season_id}:${s.ep_start}-${s.ep_end}:${s.episodes.length}`).join(",")}`;
@@ -206,7 +215,7 @@ export default function App() {
       const nextCovers: Record<number, CoverConfig> = {};
       for (const [idx, cov] of entries) nextCovers[idx] = cov;
       setCoversByDisc(nextCovers);
-      return nextPlan;
+      return nextPlanWithNames;
     },
     [selectedSeasonIds, discs, lockOrder, lockedOrderSig, forcedBreaks]
   );
@@ -512,8 +521,32 @@ export default function App() {
   const handleApplyRecommendation = (rec: RecommendedCompilation) => {
     setSelectedSeasonIds(new Set(rec.selected_season_ids));
     setExcludedEpisodeIds(new Set());
+    setCustomDiscNames({});
+    customDiscNamesRef.current = {};
     resetRecommendations();
   };
+
+  const handleRenameDisc = useCallback((discIndex: number, nextName: string | null) => {
+    setCustomDiscNames((prev) => {
+      const next = { ...prev };
+      if (nextName === null) {
+        delete next[discIndex];
+      } else {
+        next[discIndex] = nextName;
+      }
+      customDiscNamesRef.current = next;
+      return next;
+    });
+    setPlan((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        discs: prev.discs.map((d) =>
+          d.disc_index === discIndex ? { ...d, custom_disc_name: nextName } : d
+        ),
+      };
+    });
+  }, []);
 
   const handleToggleBreak = (seasonId: string) => {
     setForcedBreaks((prev) => {
@@ -846,6 +879,8 @@ export default function App() {
           onClearSelection={() => {
             setSelectedSeasonIds(new Set());
             setExcludedEpisodeIds(new Set());
+            setCustomDiscNames({});
+            customDiscNamesRef.current = {};
             resetRecommendations();
           }}
           onOpenArtPicker={(fr, seasonId) => setArtPickerTarget({ franchise: fr, seasonId })}
@@ -937,6 +972,7 @@ export default function App() {
                   setPendingExportMode(null);
                   setRenameModalOpen(true);
                 }}
+                onRenameDisc={handleRenameDisc}
               />
             </div>
           ) : (
@@ -966,6 +1002,7 @@ export default function App() {
               }}
               onOpenArtPicker={(fr, seasonId) => setArtPickerTarget({ franchise: fr, seasonId })}
               onArtUploaded={(fid) => void handleArtworkSaved(fid)}
+              onRenameDisc={handleRenameDisc}
             />
           )}
         </section>

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { BurnPlan, DiscSegment, MediaType, RecommendedCompilation } from "../types";
 import { formatBytes, formatEpNumber } from "../utils/format";
+import { DiscNameInput } from "./DiscNameInput";
 
 interface DiscPlanViewProps {
   plan: BurnPlan | null;
@@ -45,6 +46,7 @@ interface DiscPlanViewProps {
   onSelectSuggestion: (targetType: "franchise" | "season", targetId: string) => void;
   onOpenCoverForDisc: (discIndex: number) => void;
   onOpenRenameLongFiles: () => void;
+  onRenameDisc: (discIndex: number, nextName: string | null) => void;
 }
 
 const DISC_HEADER_ACCENT: Record<MediaType, string> = {
@@ -86,6 +88,7 @@ export function DiscPlanView({
   onSelectSuggestion,
   onOpenCoverForDisc,
   onOpenRenameLongFiles,
+  onRenameDisc,
 }: DiscPlanViewProps) {
   const [expandedSegments, setExpandedSegments] = useState<Record<string, boolean>>({});
 
@@ -337,16 +340,27 @@ export function DiscPlanView({
           className={`rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] overflow-hidden ${DISC_HEADER_ACCENT[disc.media_type]}`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3.5 py-2.5">
-            <div>
-              <div className="flex items-center gap-2 tabular-nums">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 tabular-nums">
                 <span
                   className={`rounded border px-1.5 py-0 text-[10px] font-bold leading-4 ${DISC_PILL_CLASS[disc.media_type]}`}
                 >
                   {disc.media_type}
                 </span>
-                <span className="text-sm font-bold text-[var(--ink-primary)]">
-                  Disc {disc.disc_index}
+                <span className="text-[11px] font-semibold text-[var(--ink-muted)]">
+                  #{disc.disc_index}
                 </span>
+                {disc.segments.length > 0 ? (
+                  <DiscNameInput
+                    disc={disc}
+                    onRenameDisc={onRenameDisc}
+                    className="min-w-[200px] flex-1 max-w-xl"
+                  />
+                ) : (
+                  <span className="text-sm font-bold text-[var(--ink-primary)]">
+                    Disc {disc.disc_index}
+                  </span>
+                )}
                 <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)]">
                   {disc.fill_percent}% full
                 </span>

@@ -15,7 +15,11 @@ from app.models.cover import ColorPair, CoverConfig, PhotoLayer, PrintMediaPrese
 from app.models.library import AnimeFranchise, LibraryIndex
 from app.models.planner import PlannedDisc
 from app.services.color_extractor import extract_colors_from_image
-from app.services.disc_naming import build_disc_stem, sanitize_windows_filename
+from app.services.disc_naming import (
+    DEFAULT_DISC_FILENAME_STEM_LIMIT,
+    build_disc_stem,
+    sanitize_windows_filename,
+)
 
 _ID_ALPHABET = string.ascii_letters + string.digits
 BD_BADGE_TOKEN = "__BD_BADGE__"
@@ -1019,6 +1023,11 @@ def render_disc_print_png(cover: CoverConfig) -> bytes:
 
 
 def build_etdx_filename(disc: PlannedDisc, total_discs: int, library: LibraryIndex) -> str:
+    custom = (disc.custom_disc_name or "").strip()
+    if custom:
+        return sanitize_windows_filename(custom, max_len=DEFAULT_DISC_FILENAME_STEM_LIMIT) + ".etdx"
+    if disc.proposed_disc_name and disc.segments:
+        return sanitize_windows_filename(disc.proposed_disc_name, max_len=DEFAULT_DISC_FILENAME_STEM_LIMIT) + ".etdx"
     fmap = {f.id: (f.primary_title or f.display_name) for f in library.franchises}
     titles = [fmap.get(fid, fid) for fid in disc.distinct_franchises]
     if not titles:

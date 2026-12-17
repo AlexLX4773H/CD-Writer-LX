@@ -39,6 +39,8 @@ class PlannedDisc(BaseModel):
     distinct_franchises: list[str] = Field(default_factory=list)
     suggested_label_text: dict[str, str | None] = Field(default_factory=dict)
     has_uncensored: bool = False
+    proposed_disc_name: str = ""
+    custom_disc_name: str | None = None
 
 
 class UnselectedSuggestion(BaseModel):

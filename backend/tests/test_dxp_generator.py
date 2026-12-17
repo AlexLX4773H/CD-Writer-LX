@@ -271,6 +271,14 @@ def test_dxp_filename_fits_cdburnerxp_path_for_love_unseen_cd_folder():
     comp = root.find("compilation")
     assert comp is not None and comp.attrib["name"] == "LUBTCNS + PWP"
 
+    # User-edited custom_disc_name overrides filename & compilation label cleanly (and obeys tight cap)
+    custom_disc = disc.model_copy(update={"custom_disc_name": "Fantasy Night Selection"})
+    assert build_dxp_filename(custom_disc, total_discs=1) == "Fantasy Night Selection.dxp"
+    assert build_dxp_volume_label(custom_disc, total_discs=1) == "Fantasy Night Selection"
+    capped_custom = build_dxp_filename(custom_disc, total_discs=1, max_filename_len=14)
+    assert capped_custom == "Fantasy Ni.dxp"
+    assert len(capped_custom) <= 14
+
 
 def test_cd_dxp_filename_limit_rejects_folder_too_deep_for_short_name():
     cd_dir = "L:\\" + ("a" * 250)

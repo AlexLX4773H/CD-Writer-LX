@@ -129,6 +129,8 @@ export interface PlannedDisc {
   distinct_franchises: string[];
   suggested_label_text: Record<string, string | null>;
   has_uncensored?: boolean;
+  proposed_disc_name?: string;
+  custom_disc_name?: string | null;
 }
 
 export interface UnselectedSuggestion {
